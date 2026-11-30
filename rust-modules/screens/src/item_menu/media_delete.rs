@@ -3,6 +3,7 @@ use super::*;
 use crate::registry::{MediaDeleteRequest, ScreenInputsLike};
 use plx_plex::plex::DeleteResult;
 use plx_ui::decision_alert::{Answers, Choice, DecisionAlert};
+use plx_ui::screen::{Activate, AxisMask, EdgeRule, ElemKind, GroupKind, Hover, Seat, Stop};
 use plx_os::i18n::msg;
 
 const CANCEL: u32 = 240;
@@ -88,7 +89,7 @@ mod tests {
     fn hero_arg(rows: Vec<HeroCtl>) -> ItemMenuArg {
         // `rk` is what the hero's Play acts on (a show page's next-up episode); Delete names the page's show.
         ItemMenuArg { sid: plx_plex::plex::ServerId::UNSET, rk: "on-deck".into(),
-            kind: ItemMenuKind::HeroOverflow { rows, opener: InstanceId(4),
+            kind: ItemMenuKind::HeroOverflow { rows, opener: InstanceId(4), page: "42".into(),
                 delete: Some(crate::registry::HeroDelete { rk: "42".into(), kind: 1,
                     title: "Disposable show".into(), show_rk: String::new() }) },
             host: EntryId(1), focus: None, anchor: [0; 4], loaded_episode: false,
@@ -109,10 +110,10 @@ mod tests {
             assert_eq!((req.rk.as_str(), req.kind), ("42", 1), "the page's show, not the next-up episode");
             with_cx(|cx| menu.build_rows(<HostFixture as crate::registry::MetadataLike>::metadata(cx), DeckPress::Details));
             for (i, ctl) in rows.iter().enumerate() {
-                assert!(matches!(menu.form.binding_at(i), Some(binding) if binding.id == ItemRow::Hero(*ctl)));
+                assert!(matches!(menu.form().binding_at(i), Some(binding) if binding.id == ItemRow::Hero(*ctl)));
             }
-            assert!(matches!(menu.form.binding_at(rows.len()), Some(binding) if binding.id == ItemRow::Delete));
-            assert!(menu.form.binding_at(rows.len() + 1).is_none());
+            assert!(matches!(menu.form().binding_at(rows.len()), Some(binding) if binding.id == ItemRow::Delete));
+            assert!(menu.form().binding_at(rows.len() + 1).is_none());
         }
     }
 

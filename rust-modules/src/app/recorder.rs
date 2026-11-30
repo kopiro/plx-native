@@ -1083,6 +1083,7 @@ impl Recplay {
             super::bootstrap::Preflight::Record => {
                 let dir = plx_base::paths::runtime_dir().join("plxnative-recordings").join("latest");
                 let sink = DirSink::create(&dir).map_err(|_| "cannot create private recording")?;
+                super::clock::hold_no_wall();
                 Self::recording_with_sink(initial, Box::new(sink))
             }
             super::bootstrap::Preflight::Replay { recording, mode, .. } => {
@@ -2894,11 +2895,20 @@ mod tests {
         // 0xd80b_045a_c4aa_fc9b.
         // The live player's banner, zap and art phases join the Player and Live TV screens' canon (only the screen
         // half moves): previously 0xcb36_5b40_2b40_643f.
+        // The hero menus' `…` menu hosts Select Version and Audio & Subtitles as pages (the item menu's
+        // `Action::Pick`, its page depth): previously 0x705f_6115_6a7b_0b8c.
+        // The Live TV Guide's window start becomes the reader's own (`guide:Option<(page,window,ahead)>`) and joins the Live TV
+        // screen's canon (only the screen half moves): previously 0x206d_ac83_c50c_4704.
+        // Live TV Browse (the scope's filter, the empty-filter mode, the filter menu surface and its shape; the menu's checked filter
+        // joins its shape: the menu stays up with the check moved): previously
+        // 0xfe55_9a06_f7a0_5802.
         // Media deletion (#1407) adds the item menu's confirmation state and the hero overflow's Delete
-        // subject (only the screen half moves): previously 0x4dc9_4255_d0b1_4f65.
-        assert_eq!(state_fp(), 0x8555_3504_70b3_7aa4, "current V13 producer census");
-        assert_ne!(state_fp(), 0x4dc9_4255_d0b1_4f65, "the census before media deletion");
-        assert_ne!(state_fp(), 0x47e3_273e_629d_e65d, "media deletion's census before the hero row and Live TV joined it");
+        // subject (only the screen half moves): previously 0x8203_7c2e_b468_11a1.
+        assert_eq!(state_fp(), 0x0fcd_7a55_4f3e_99cb, "current V13 producer census");
+        assert_ne!(state_fp(), 0x8203_7c2e_b468_11a1, "the census before media deletion");
+        assert_ne!(state_fp(), 0xfe55_9a06_f7a0_5802, "the census before Live TV Browse and its filter menu");
+        assert_ne!(state_fp(), 0x206d_ac83_c50c_4704, "the census before the Live TV Guide's scope, page and window");
+        assert_ne!(state_fp(), 0x705f_6115_6a7b_0b8c, "the census before the hero menu's pages");
         assert_ne!(state_fp(), 0xcb36_5b40_2b40_643f, "the census before the live player's zap, art and banner phases");
         assert_ne!(state_fp(), 0xd80b_045a_c4aa_fc9b, "the census before the Library order page and the table's lift and glide springs");
         assert_ne!(state_fp(), 0xb0b8_437b_410f_aab3, "the census before the shelf's recorded library");

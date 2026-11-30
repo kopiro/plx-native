@@ -11,8 +11,8 @@ use plx_ui::dispatch::Tap;
 fn channel(vcn: &str, name: &str) -> Channel {
     Channel { sid: plx_plex::plex::ServerId::from_raw(0), dvr: "7".into(),
         channel: format!("C{vcn}.242.ersatztv.org"), vcn: vcn.into(), name: name.into(),
-        thumb: String::new(), now: "Family Show".into(), now_thumb: String::new(),
-        now_summary: String::new(), begins_at: 0, ends_at: 0 }
+        thumb: String::new(),
+        airings: plx_data::livetv::Airings::on_then(plx_data::livetv::LiveAiring::new("Family Show", 0, 0), Vec::new()) }
 }
 
 #[derive(Default)]
@@ -135,6 +135,76 @@ fn channel_requests_wrap_the_lineup_and_keep_the_original_return_entry() {
 /// make the exit retire a live session through the engine).
 fn note_tune(app: &mut App) {
     app.runtime.bridge(&mut app.bridge).note_live_tune(&app.player.session);
+}
+
+/// A digit key's press, as the keyboard or a remote delivers it.
+fn digit_press(d: u8, now: u32) -> InputEvent<u32> {
+    InputEvent {
+        at: Tick { ms: now, dt_us: 16_000 },
+        source: plx_machine::machine::Source::Script,
+        kind: plx_machine::machine::InputKind::Key {
+            key: Key::Other,
+            sym: 48 + u32::from(d),
+            wcode: 0,
+            edge: plx_machine::machine::Edge::Down,
+            at_edge: false,
+        },
+    }
+}
+
+/// The number-entry surfaces in the tree, with what each has typed.
+fn entries(app: &App) -> Vec<String> {
+    app.pages.nav.modals.surfaces.iter().filter_map(|s| {
+        let panel = s.entry.inst.as_ref()?.screen.as_any()?.downcast_ref::<plx_screens::channel_entry_panel::ChannelEntryScreen>()?;
+        Some(panel.machine().typed().to_string())
+    }).collect()
+}
+
+/// **Two digits in one frame open ONE number entry, with both digits.** A surface mounts at the commit, once a frame, so
+/// the second key's request cannot see the first panel in the tree: it must be folded into the parked request, not
+/// presented again (two panels would each tune their own highlight, and the lower one would tune after the top one
+/// was dismissed or still reads "No channel").
+#[test]
+fn two_digits_in_one_frame_open_one_number_entry_over_the_player() {
+    let _serial = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("livetv-entry-two-digits");
+    plx_plex::plex::reset_servers_for_test();
+    let mut app = app();
+    let mut now = 0;
+    open_live(&mut app, &mut now);
+    start_channel(&mut app, &mut now);
+    note_tune(&mut app);
+    let publish = |app: &mut App| app.runtime.bridge(&mut app.bridge).publish_playback(&app.player.session, true, None);
+    publish(&mut app);
+    let at = now + 16;
+    step(&mut app, &mut now, vec![digit_press(1, at), digit_press(0, at)]);
+    for _ in 0..24 {
+        publish(&mut app);
+        step(&mut app, &mut now, Vec::new());
+    }
+    assert_eq!(entries(&app), vec!["10".to_string()], "one surface, typed with both keys");
+    // a third key reaches that one surface as input, not a second panel
+    publish(&mut app);
+    let at = now + 16;
+    step(&mut app, &mut now, vec![digit_press(2, at)]);
+    publish(&mut app);
+    step(&mut app, &mut now, Vec::new());
+    assert_eq!(entries(&app).len(), 1);
+}
+
+/// The same over the What's on page, where the panel is a `ContentPanel`.
+#[test]
+fn two_digits_in_one_frame_open_one_number_entry_over_the_page() {
+    let _serial = plx_base::testlock::serial();
+    let _session = plx_plex::plex::session::TempSession::new("livetv-entry-two-digits-page");
+    plx_plex::plex::reset_servers_for_test();
+    let mut app = app();
+    let mut now = 0;
+    open_live(&mut app, &mut now);
+    let at = now + 16;
+    step(&mut app, &mut now, vec![digit_press(1, at), digit_press(0, at)]);
+    settle(&mut app, &mut now);
+    assert_eq!(entries(&app), vec!["10".to_string()]);
 }
 
 /// The server admits the tune the rig's plan resolution never makes: the session holds a live session
@@ -378,14 +448,13 @@ fn live_banner_uses_the_existing_caption_and_tracks_the_airing() {
         ("101", "Next Show", "101 · Next Show"), ("", "Next Show", "Next Show"), ("101", "", "101"), ("", "", "")] {
         let mut ch = channel(number, "Family Channel");
         ch.channel = "C101.242.ersatztv.org".into();
-        ch.now = programme.into();
-        ch.now_summary = format!("About {programme}");
-        ch.begins_at = 1_792_523_168;
-        ch.ends_at = 1_792_524_417;
+        ch.airings = plx_data::livetv::Airings::on_then(plx_data::livetv::LiveAiring {
+            summary: format!("About {programme}"), ..plx_data::livetv::LiveAiring::new(programme, 1_792_523_168, 1_792_524_417)
+        }, Vec::new());
         crate::app::playback::publish_live_banner(&mut app.player.session, &[ch]);
         let info = plx_media::route::live_info(&app.player.session).expect("the tuned channel's facts");
-        assert_eq!(info.channel.now_summary, format!("About {programme}"));
-        assert_eq!((info.channel.begins_at, info.channel.ends_at), (1_792_523_168, 1_792_524_417), "the raw airing, worded at draw");
+        assert_eq!(info.channel.airings.on_air().map(|a| a.summary.clone()), Some(format!("About {programme}")));
+        assert_eq!((info.channel.airings.begins_at(), info.channel.airings.ends_at()), (1_792_523_168, 1_792_524_417), "the raw airing, worded at draw");
         // SAFETY: the session owns the NUL-terminated banner for this assertion.
         assert_eq!(unsafe { std::ffi::CStr::from_ptr(plx_media::route::ctxline_cptr(&app.player.session)) }.to_str().unwrap(), expected);
     }
@@ -403,9 +472,7 @@ fn an_unchanged_channel_is_not_republished_and_a_rollover_is() {
     start_channel(&mut app, &mut now);
     let mut ch = channel("101", "Family Channel");
     ch.channel = "C101.242.ersatztv.org".into();
-    ch.now = "Family Show".into();
-    ch.begins_at = 1_792_523_168;
-    ch.ends_at = 1_792_526_768;
+    ch.airings = plx_data::livetv::Airings::on_then(plx_data::livetv::LiveAiring::new("Family Show", 1_792_523_168, 1_792_526_768), Vec::new());
     let info_at = |app: &App| plx_media::route::live_info(&app.player.session).expect("the tuned channel's facts") as *const plx_media::route::LiveInfo;
     crate::app::playback::publish_live_banner(&mut app.player.session, std::slice::from_ref(&ch));
     let first = info_at(&app);
@@ -416,12 +483,10 @@ fn an_unchanged_channel_is_not_republished_and_a_rollover_is() {
     }
     assert_eq!(info_at(&app), first, "an unchanged channel keeps its info");
     // A programme rollover is a different row and is published.
-    ch.now = "Next Show".into();
-    ch.begins_at = ch.ends_at;
-    ch.ends_at += 3_600;
+    ch.airings = plx_data::livetv::Airings::on_then(plx_data::livetv::LiveAiring::new("Next Show", 1_792_526_768, 1_792_530_368), Vec::new());
     crate::app::playback::publish_live_banner(&mut app.player.session, std::slice::from_ref(&ch));
     let info = plx_media::route::live_info(&app.player.session).unwrap();
-    assert_eq!((info.channel.now.as_str(), info.channel.begins_at), ("Next Show", 1_792_526_768));
+    assert_eq!((info.channel.airings.now_title(), info.channel.airings.begins_at()), ("Next Show", 1_792_526_768));
     player_request(&mut app, now, plx_screens::registry::PlayerReq::Exit);
 }
 
