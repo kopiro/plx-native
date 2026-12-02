@@ -1421,7 +1421,7 @@ fn hero_focus_follows_its_control_when_the_set_grows_under_it() {
 #[test]
 fn hero_focus_stays_in_place_when_also_available_lands() {
     let before = hero::HeroSet {
-        delete_menu: false,
+        delete: false,
         watchlist: true,
         go_show: false,
         version: false,
@@ -1592,7 +1592,7 @@ fn a_landed_view_state_refresh_puts_the_browsed_season_back_and_never_steers_ano
 fn a_pointer_lands_on_the_capsule_the_unfurl_drew() {
     let y = 812.0;
     let set = hero::HeroSet {
-        delete_menu: false,
+        delete: false,
         watchlist: true,
         go_show: false,
         version: false,
@@ -6111,6 +6111,7 @@ fn an_episode_gets_a_go_to_show_disc_that_presses_the_item_menus_navigation() {
     let set = screen.hero_set(test_store().view());
     assert!(set.go_show);
     assert_eq!(hero::overflow_ctls(set).1, 0, "an episode page with this few actions has no …");
+    assert!(!set.delete, "this profile has no deletion permission");
     assert!(!set.watchlist, "no plex guid: the bookmark disc is not in this row");
     assert_eq!(hero::index_of(set, hero::HeroCtl::GoToShow), Some(2));
     let (_, fx) = step(
@@ -6246,18 +6247,26 @@ pub(crate) fn detail_conforms() -> plx_ui::a11y::Namespaces {
 #[path = "hero_shade_tests.rs"]
 mod hero_shade;
 
+/// Without the server's delete permission the row has no Delete, and so no … of its own.
 #[test]
 fn the_detail_more_disc_is_absent_without_delete_permission() {
     let _guard = install(Detail { sid: ServerId::UNSET, rk: "movie".into(),
         title: "Disposable movie".into(), kind: "movie".into(), ..Default::default() });
     let screen = bare(&_guard, ServerId::UNSET, "movie");
-    assert!(!screen.hero_set(test_store().view()).delete_menu);
+    let set = screen.hero_set(test_store().view());
+    assert!(!set.delete);
+    assert_eq!(hero::index_of(set, hero::HeroCtl::More), None, "a movie this bare has nothing to move under …");
     clear();
 }
 
+/// **Delete lives under the hero's …** (#1407 on top of the hero row, #1553): with the captured
+/// server's permission the page offers it for its own item, which brings the … even when no action
+/// overflowed, and the … menu it opens ends with Delete for that item; withdrawn, both go, and a
+/// press on the stale … opens nothing.
 #[test]
 fn the_detail_more_disc_tracks_the_captured_server_delete_permission() {
-    for kind in ["movie", "show", "season", "episode"] {
+    let opener = plx_machine::machine::InstanceId(4);
+    for (kind, want) in [("movie", 0), ("show", 1), ("season", 2), ("episode", 3)] {
         let _guard = install(Detail { sid: ServerId::UNSET, rk: "42".into(),
             title: "Disposable item".into(), kind: kind.into(), ..Default::default() });
         let mut screen = bare(&_guard, ServerId::UNSET, "42");
@@ -6265,17 +6274,23 @@ fn the_detail_more_disc_tracks_the_captured_server_delete_permission() {
         let mut inputs = crate::registry::ScreenInputs::default();
         inputs.deletable = std::sync::Arc::new(vec![(ServerId::from_raw(3), key)]);
         step_with_inputs(&mut screen, &ScreenEvent::Tick(Default::default()), None, &inputs);
-        assert!(!screen.hero_set(test_store().view()).delete_menu, "another server's permission is insufficient");
+        assert!(!screen.hero_set(test_store().view()).delete, "another server's permission is insufficient");
         inputs.deletable = std::sync::Arc::new(vec![(ServerId::UNSET, key)]);
         step_with_inputs(&mut screen, &ScreenEvent::Tick(Default::default()), None, &inputs);
-        assert!(screen.hero_set(test_store().view()).delete_menu, "{kind}");
+        let set = screen.hero_set(test_store().view());
+        assert!(set.delete, "{kind}");
+        assert!(hero::index_of(set, hero::HeroCtl::More).is_some(), "{kind}: Delete brings the …");
         let focus = Some(FocusKey { entry: EntryId(7), elem: hero::ELEM_MORE });
-        assert!(screen.hero_overflow(focus, test_store().view(), plx_machine::machine::InstanceId(1)).is_some());
+        let (_, menu) = screen.hero_overflow(focus, test_store().view(), opener).expect("the … opens a menu");
+        let crate::registry::ItemMenuKind::HeroOverflow { delete: Some(subject), .. } = menu else {
+            panic!("{kind}: the … menu offers Delete");
+        };
+        assert_eq!((subject.rk.as_str(), subject.kind), ("42", want), "{kind}: the page's own item");
         inputs.deletable = Default::default();
         let (_, fx) = step_with_inputs(&mut screen, &ScreenEvent::Activate(hero::ELEM_MORE),
             Some(hero::ELEM_MORE), &inputs);
-        assert!(!screen.hero_set(test_store().view()).delete_menu);
-        assert!(screen.hero_overflow(focus, test_store().view(), plx_machine::machine::InstanceId(1)).is_none());
+        assert!(!screen.hero_set(test_store().view()).delete);
+        assert!(screen.hero_overflow(focus, test_store().view(), opener).is_none());
         assert!(!fx.iter().any(|effect| matches!(&effect.fx, Fx::App(AppFx::Content(ContentReq::ItemMenu)))));
         clear();
     }

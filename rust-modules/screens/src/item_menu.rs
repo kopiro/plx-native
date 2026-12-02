@@ -85,9 +85,10 @@ use plx_machine::machine::{
     LogicalState, Machine, NavOp, MachineId, Delivery,
 };
 use plx_ui::a11y::{A11y, A11yPath, Role};
+use plx_ui::frame::Budget;
 use plx_ui::menu::{Class, Event, Host, Menu, Out, Page};
 use plx_ui::screen::{
-    At, Dir, Focusable, GroupSpec, Placed, RenderStrategy, Screen, ScreenEvent, Step,
+    At, Dir, DrawFrame, Focusable, GroupSpec, Placed, RenderStrategy, Scrim, Screen, ScreenEvent, Step,
 };
 use plx_appkit::preplay_tracks::{self as tracks, Pick, PickPage, PickRow, PickerCore};
 use plx_ui::table::Row;
@@ -209,7 +210,6 @@ impl Action {
     fn write(&self, c: &mut Canon) {
         // The tags are the recorded shape's (`SHAPE`); 0 was the retired `None` sentinel.
         let tag = match self {
-            Action::Delete(_) => 16,
             Action::GoToItem(_) => 1,
             Action::GoToShow(..) => 2,
             Action::MarkWatched(_) => 3,
@@ -226,6 +226,7 @@ impl Action {
             Action::SelectVersion { .. } => 13,
             Action::Hero(_) => 14,
             Action::Pick(_) => 15,
+            Action::Delete(_) => 16,
         };
         c.u32(tag).str(self.rk());
         if let Action::WatchlistAdd { hex } = self {
@@ -258,6 +259,7 @@ impl Action {
 
 /// `media:u64(PlayVersion only)` is the pinned spelling of tag 13's payload, which `Action::SelectVersion` keeps:
 /// renaming what a press MEANS changes neither the canonical bytes nor the shape (`SCREEN_SHAPES_PIN`).
+/// Tag 16 is `Action::Delete`; `deletion` is the confirmation's own state (`media_delete::DeleteUi::write`).
 pub const SHAPE: &str =
     "ItemMenu{arg:ItemMenuArg,acts:[Option<Action{tag:u32,rk:str,season:u32,part:str,vcodec:str,acodec:str,title:str,hex:str(WatchlistAdd only),media:u64(PlayVersion only),ctl:u32(Hero only),pick:u32(Pick only)}>],sel:i32,depth:u32,\
      table:TableViewMotion,deletion:{phase:u32,title:str,open:bool,choice:u32,scroll:u32,result:Option<u32>,request:Option<sid:u32,rk:str,kind:u32,show_rk:str,profile:u32,instance:u32,token:u32,grant:u32>}}";
@@ -313,7 +315,6 @@ impl ItemRow {
     /// number. A `ItemRow::Version` is named by its position instead (`itemmenu.version.<n>`).
     fn a11y_name(self) -> &'static str {
         match self {
-            ItemRow::Delete => "delete",
             ItemRow::GoToItem => "go_to_item",
             ItemRow::GoToShow => "go_to_show",
             ItemRow::MarkWatched => "mark_watched",
@@ -329,6 +330,7 @@ impl ItemRow {
             // Named by its control in `a11y` (`itemmenu.hero.<ctl>`), which reads the control itself.
             ItemRow::Hero(_) => "hero",
             ItemRow::Version(_) => "version",
+            ItemRow::Delete => "delete",
             ItemRow::Pick(_) => "pick",
         }
     }
@@ -786,13 +788,18 @@ struct PageSource<'a> {
     face: Option<&'a watchlist::Face>,
     root: &'a RootInputs,
     hero: Option<&'a Hero>,
-    delete_request: Option<&'a crate::registry::MediaDeleteRequest>,
+    delete_rk: Option<&'a str>,
 }
 
 macro_rules! source {
     ($menu:expr) => {
-        PageSource { arg: &$menu.arg, face: $menu.face.as_ref(), root: &$menu.root, hero: $menu.hero.as_ref(),
-            delete_request: $menu.deletion.request.as_ref() }
+        PageSource {
+            arg: &$menu.arg,
+            face: $menu.face.as_ref(),
+            root: &$menu.root,
+            hero: $menu.hero.as_ref(),
+            delete_rk: $menu.deletion.request.as_ref().map(|r| r.rk.as_str()),
+        }
     };
 }
 
@@ -825,8 +832,7 @@ impl PageSource<'_> {
             }
             ItemMenuKind::Episode { mark, versions } => build_episode(&arg.rk, *mark, versions, self.face),
             ItemMenuKind::Season { mark, .. } => build_season(&arg.rk, *mark, self.face),
-            ItemMenuKind::HeroOverflow { rows, .. } | ItemMenuKind::Detail { rows, .. } =>
-                build_hero_overflow(rows, &|ctl| self.page_for(ctl)),
+            ItemMenuKind::HeroOverflow { rows, .. } => build_hero_overflow(rows, &|ctl| self.page_for(ctl)),
             ItemMenuKind::Catalog { state } => {
                 let guid = arg.catalog.as_ref().map_or("", |c| c.guid.as_str());
                 let kind = arg.catalog.as_ref().map_or(plx_data::watchlist::model::Kind::Movie, |c| c.kind);
@@ -835,15 +841,16 @@ impl PageSource<'_> {
                 build_catalog(*state, kind, &arg.rk, guid, member)
             }
         };
-        if let Some(request) = self.delete_request {
-            form.section(FormSection::new("").item(
+        // Delete, when this menu offers it ([`media_delete::DeleteUi::capture`]), is the last row, in a
+        // section of its own; the key it carries is the captured target's, never a hero menu's Play item.
+        match self.delete_rk {
+            Some(rk) => form.section(FormSection::new("").item(
                 ItemRow::Delete,
                 RowKind::Button,
-                Action::Delete(request.rk.clone()),
+                Action::Delete(rk.to_string()),
                 Row::new(plx_os::i18n::msg::browse_delete_action()).licon(Icon::Trash).danger(),
-            ))
-        } else {
-            form
+            )),
+            None => form,
         }
     }
 
@@ -940,10 +947,10 @@ pub struct ItemMenuScreen {
     /// The Watchlist subject captured when the menu opened; `None` omits the membership row
     /// (plex.tv unreachable, or the item has no catalog guid). See [`watchlist::Face`].
     face: Option<watchlist::Face>,
+    deletion: media_delete::DeleteUi,
     root: RootInputs,
     /// A hero control's menu: its page content. `None` for a tile's menu.
     hero: Option<Hero>,
-    deletion: media_delete::DeleteUi,
 }
 
 /// Play Trailer only when the already-loaded Detail is this movie/show and already has a trailer.
@@ -965,7 +972,7 @@ fn cached_trailer(
 
 impl ItemMenuScreen {
     pub fn new(entry: EntryId, arg: ItemMenuArg) -> Self {
-        let hero = matches!(arg.kind, ItemMenuKind::HeroOverflow { .. } | ItemMenuKind::Detail { .. }).then(|| Hero::new(arg.sid, &arg.rk));
+        let hero = matches!(arg.kind, ItemMenuKind::HeroOverflow { .. }).then(|| Hero::new(arg.sid, &arg.rk));
         // a hero control's menu grows out of it; a tile's stands beside the card, which stays whole above the dim.
         // A short list of one-line actions: BODY labels, not menu-size HEADLINE.
         let host = if hero.is_some() {
@@ -980,9 +987,9 @@ impl ItemMenuScreen {
             repeat: RepeatGate::IDLE,
             built: false,
             face: None,
+            deletion: media_delete::DeleteUi::new(),
             root: RootInputs { trailer: None, deck_press: DeckPress::Play },
             hero,
-            deletion: media_delete::DeleteUi::new(),
         }
     }
 
@@ -1015,11 +1022,7 @@ impl ItemMenuScreen {
         // the pages a hero control's rows open, read once off the page the menu hangs off (as the standalone
         // panels read theirs at mount): by the PAGE's key, not the item Play acts on, which on a show page
         // is its on-deck episode
-        if let Some(hero) = &mut self.hero {
-            let page = match &self.arg.kind {
-                ItemMenuKind::HeroOverflow { page, .. } => page,
-                _ => &self.arg.rk,
-            };
+        if let (Some(hero), ItemMenuKind::HeroOverflow { page, .. }) = (&mut self.hero, &self.arg.kind) {
             (hero.versions, hero.taken) = crate::registry::hero_page_versions(meta, self.arg.sid, page);
             hero.tracks = PickerCore::new(crate::registry::page_preplay_tracks(meta, self.arg.sid, page));
         }
@@ -1057,6 +1060,7 @@ impl ItemMenuScreen {
         match out {
             Out::Stay | Out::Moved | Out::Edge => {}
             Out::Dismiss => self.dismiss(fx),
+            // Delete confirms inside this menu (`media_delete`), in any menu that offers it, the hero's … included.
             Out::Picked(Action::Delete(_)) => self.deletion.open(),
             Out::Picked(act) if self.hero.is_some() => self.activate_hero_menu(act, elem, fx),
             Out::Picked(act) => self.commit(act, fx),
@@ -1067,7 +1071,7 @@ impl ItemMenuScreen {
     /// handed back to the page that owns the hero (its `activate_hero` is the one path: Go to Show, Play from
     /// Start, Trailer, ...); a pick on a page acts.
     fn activate_hero_menu<H: AppLike>(&mut self, act: Action, elem: Option<u32>, fx: &mut Effects<'_, H>) {
-        let (ItemMenuKind::HeroOverflow { opener, .. } | ItemMenuKind::Detail { opener, .. }) = &self.arg.kind else { return };
+        let ItemMenuKind::HeroOverflow { opener, .. } = &self.arg.kind else { return };
         let opener = *opener;
         match act {
             Action::Hero(ctl) => {
@@ -1159,22 +1163,7 @@ impl ItemMenuScreen {
 impl<H: AppLike + crate::registry::MetadataLike + crate::registry::ScreenInputsLike> Machine<H> for ItemMenuScreen {
     type Ev = ScreenEvent<H>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) -> Handled {
-        let confirming = self.deletion.visible();
-        let handled = self.deletion.step(self.entry, ev, cx, fx);
-        if confirming {
-            // Keep the hidden menu's morph clock alive while the confirmation owns focus and input.
-            match ev {
-                ScreenEvent::Tick(tick) => {
-                    step!(self, Event::Tick { dt: tick.dt(), measure: cx.measure, focus: None });
-                }
-                ScreenEvent::Closing => { step!(self, Event::Closing); }
-                _ => {}
-            }
-            return if handled { Handled::Yes } else { Handled::No };
-        }
-        if handled {
-            return Handled::Yes;
-        }
+        if self.deletion.step(self.entry, ev, cx, fx) { return Handled::Yes; }
         if let ScreenEvent::Mount = ev {
             self.deletion.capture(&self.arg, H::metadata(cx), H::screen_inputs(cx));
             if let Some(hero) = &mut self.hero {
@@ -1224,9 +1213,8 @@ impl plx_ui::menu::HasMenu for ItemMenuScreen {
 
 impl<H: AppLike> Focusable<H> for ItemMenuScreen {
     fn groups(&self, cx: &Cx<'_, H>, out: &mut Vec<GroupSpec>) {
-        if !self.deletion.groups(cx, out) {
-            self.menu.groups(GroupId(0), cx.measure, out);
-        }
+        if self.deletion.groups(cx, out) { return; }
+        self.menu.groups(GroupId(0), cx.measure, out);
     }
     fn group_of(&self, elem: &u32, _: &Cx<'_, H>) -> Option<GroupId> {
         if self.deletion.visible() { return self.deletion.group_of(*elem); }
@@ -1241,9 +1229,9 @@ impl<H: AppLike> Focusable<H> for ItemMenuScreen {
         self.menu.place(elem, cx.measure)
     }
     fn reconcile(&self, want: FocusKey<u32>, _: &Cx<'_, H>) -> FocusKey<u32> {
+        if self.deletion.visible() { return self.deletion.reconcile(self.entry, want); }
         // a page that was just left for another (a pop): the ring goes to the row the form restored, the one
         // that opened the page, as a seat does
-        if self.deletion.visible() { return self.deletion.reconcile(self.entry, want); }
         self.menu.reconcile(self.entry, want, GroupId(0))
     }
     fn seat(&self, _: GroupId, _: Placed, _: &Cx<'_, H>) -> FocusKey<u32> {
@@ -1256,7 +1244,12 @@ impl<H: AppLike> Focusable<H> for ItemMenuScreen {
     /// ([`ItemMenuArg::rk`], captured at open): a row (Play, Mark watched, Remove from Deck, a Watchlist
     /// write) acts on THAT title, so a press names it. A Catalog menu (a Watchlist tile no server holds)
     /// has no ratingKey, so its rows carry no subject.
+    ///
+    /// While the delete confirmation is up its answers are the page's only elements (as `groups`
+    /// declares them), and they are named by the shared `AlertAnswers` projection: `alert.cancel` /
+    /// `alert.delete`, or the cancel slot alone on its one-answer cards.
     fn a11y(&self, key: &u32, _: &Cx<'_, H>) -> Option<A11y<'_>> {
+        if self.deletion.visible() { return self.deletion.alert_answers().a11y(*key); }
         let form = self.menu.form();
         let index = form.index_of_key(RowKey(*key))?;
         let path = match *form.id_at(index)? {
@@ -1281,9 +1274,17 @@ impl<H: AppLike> Focusable<H> for ItemMenuScreen {
         Some(if self.arg.rk.is_empty() { a } else { a.with_subject(self.arg.rk.as_str()) })
     }
     fn a11y_elems(&self, g: GroupId, _: &Cx<'_, H>, out: &mut Vec<u32>) {
+        if self.deletion.visible() {
+            self.deletion.alert_answers().elems(g, out);
+            return;
+        }
         if g == GroupId(0) {
             out.extend(self.menu.focusable());
         }
+    }
+    fn a11y_find(&self, path: &A11yPath, cx: &Cx<'_, H>) -> Option<u32> {
+        if self.deletion.visible() { return self.deletion.alert_answers().find(path); }
+        plx_ui::a11y::default_walk(self, path, cx)
     }
 }
 
@@ -1291,20 +1292,28 @@ impl<H: AppLike + crate::registry::MetadataLike + crate::registry::ScreenInputsL
     fn opener(&self) -> Option<(EntryId, Option<FocusKey<u32>>)> {
         Some(ItemMenuScreen::opener(self))
     }
-    // The shared menu owns the glass. The decision alert takes over draw and pointer input.
-    fn opener_alpha(&self) -> f32 { self.menu.opener_alpha() }
-    fn handed_back(&self) -> bool { self.menu.handed_back() }
-    fn scrim(&self) -> plx_ui::screen::Scrim { self.menu.scrim() }
-    fn prepare(&mut self, _: &mut plx_ui::frame::Budget, cx: &Cx<'_, H>) { self.menu.prepare(cx.measure); }
-    fn pointer_held(&self) -> bool { !self.deletion.visible() && self.menu.pointer_held() }
-    fn draw(&mut self, f: &mut plx_ui::screen::DrawFrame<'_, '_, H>) {
-        plx_ui::profile::phase("dt.item_menu", || {
-            if self.deletion.visible() {
-                self.deletion.draw(self.entry, f);
-            } else {
-                self.menu.draw(f, self.entry);
-            }
-        });
+    fn opener_alpha(&self) -> f32 {
+        self.menu.opener_alpha()
+    }
+    fn handed_back(&self) -> bool {
+        self.menu.handed_back()
+    }
+    fn scrim(&self) -> Scrim {
+        self.menu.scrim()
+    }
+    fn prepare(&mut self, _: &mut Budget, cx: &Cx<'_, H>) {
+        self.menu.prepare(cx.measure);
+    }
+    fn pointer_held(&self) -> bool {
+        self.menu.pointer_held()
+    }
+    fn draw(&mut self, f: &mut DrawFrame<'_, '_, H>) {
+        if self.deletion.visible() {
+            self.deletion.draw(self.entry, f);
+            return;
+        }
+        let entry = self.entry;
+        plx_ui::profile::phase("dt.item_menu", || self.menu.draw(f, entry))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -3022,7 +3031,7 @@ pub(crate) mod tests {
         let rows = vec![HeroCtl::GoToShow, HeroCtl::Restart, HeroCtl::Version, HeroCtl::AudioSubtitles];
         let mut arg = card_arg(&item(3, PosterMark::None), false);
         arg.anchor = [600.0f32, 760.0, 64.0, 64.0].map(f32::to_bits);
-        arg.kind = ItemMenuKind::HeroOverflow { rows, opener: plx_machine::machine::InstanceId(4), page: arg.rk.clone() };
+        arg.kind = ItemMenuKind::HeroOverflow { rows, opener: plx_machine::machine::InstanceId(4), page: arg.rk.clone(), delete: None };
         let mut menu = ItemMenuScreen::new(EntryId(7), arg);
         menu.build_rows(test_store().view(), DeckPress::Play);
         menu
@@ -3042,7 +3051,7 @@ pub(crate) mod tests {
         .unwrap_or_default()
     }
 
-    fn tick(menu: &mut ItemMenuScreen, ms: &mut u32, n: usize) {
+    pub(super) fn tick(menu: &mut ItemMenuScreen, ms: &mut u32, n: usize) {
         for _ in 0..n {
             *ms += 16;
             step_ev(menu, &ScreenEvent::Tick(Tick { ms: *ms, dt_us: 16_667 }));

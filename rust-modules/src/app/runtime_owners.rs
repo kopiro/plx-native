@@ -297,3 +297,4 @@ mod tests {
         assert_eq!(second.bridge().views().today, None);
     }
 }
+

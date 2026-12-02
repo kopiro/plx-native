@@ -1264,7 +1264,7 @@ impl TableView {
         }
         for section in &self.sections {
             if !section.header.is_empty() {
-                let header = measure.width_str(&section.header.to_uppercase(), theme::size::CAPTION, false);
+                let header = Self::caps_width(&section.header.to_uppercase(), self.header_tracking(), measure);
                 let band = if section.accessory.is_empty() {
                     header / h
                 } else {
@@ -1357,9 +1357,8 @@ impl TableView {
             if !section.header.is_empty() {
                 let header_text = section.header.to_uppercase();
                 // As the draw elides it: a board table tracks its caps, and the tracking is width too.
-                let header_nat = measure.width_str(&header_text, theme::size::CAPTION, false)
-                    + plx_gfx::text::tracking_extra(&header_text, self.header_tracking());
-                let (header_w, accessory_w) = Self::header_columns(section, frame_w, measure, headroom);
+                let header_nat = Self::caps_width(&header_text, self.header_tracking(), measure);
+                let (header_w, accessory_w) = self.header_columns(section, frame_w, measure, headroom);
                 if header_w + FIT_EPS < header_nat / headroom {
                     out.push(FitIssue { role: FitRole::Header, origin: section.header_origin, text: header_text, natural: header_nat, budget: header_w });
                 }
@@ -1544,12 +1543,18 @@ impl TableView {
     /// [`Section::accessory_app_prefix`]), the roles swap: the accessory is the primary, guaranteed
     /// at least that app text's width (hugged, like a row label), and the server header elides
     /// first. The accessory then elides only its server tail.
-    fn header_columns(section: &Section, frame_w: f32, measure: &dyn plx_machine::machine::Measure, headroom: f32) -> (f32, f32) {
+    /// Measured width of an upper-cased section header at `CAPTION`, including its letter-spacing.
+    fn caps_width(upper: &str, tracking: f32, measure: &dyn plx_machine::machine::Measure) -> f32 {
+        measure.width_str(upper, theme::size::CAPTION, false)
+            + plx_gfx::text::tracking_extra(upper, tracking)
+    }
+
+    fn header_columns(&self, section: &Section, frame_w: f32, measure: &dyn plx_machine::machine::Measure, headroom: f32) -> (f32, f32) {
         let span = (frame_w - 2.0 * CONTENT_X).max(0.0);
         if section.accessory.is_empty() {
             return (span, 0.0);
         }
-        let header_nat = measure.width_str(&section.header.to_uppercase(), theme::size::CAPTION, false) / headroom;
+        let header_nat = Self::caps_width(&section.header.to_uppercase(), self.header_tracking(), measure) / headroom;
         let accessory_nat = measure.width_str(&section.accessory, theme::size::MICRO, false).min(ACCESSORY_W) / headroom;
         let floor = Self::accessory_floor(section, measure) / headroom;
         if floor == 0.0 {
@@ -1614,36 +1619,37 @@ impl TableView {
         self.list_focused && !(self.n_rows() > 0 && self.rows_at(self.sel).moving.is_lifted())
     }
 
-    /// The share of the pill that sits on disabled rows, for the draw census and tests.
+    /// How much of the pill is the GHOST right now, 0..1: the share of the pill's travel that sits on
+    /// [`Row::disabled`] rows, by the very coverage rule the ink follows ([`Self::pill_cover`]), so
+    /// the fill and the ink can never disagree about which row the pill is on. The sum is clamped:
+    /// between two disabled rows the pill is ghost throughout (their two coverages add to one).
+    /// 0 for a table with no disabled row, which then pays no walk.
     fn ghost_cover(&self) -> f32 {
-        self.styled_pill_cover().0
+        self.row_cover(|row| row.disabled)
     }
 
-    /// Disabled and danger fill follow the same coverage rule as the ink. Walk once for both;
-    /// ordinary tables with no styled rows pay no walk. A disabled danger row counts only as ghost.
-    fn styled_pill_cover(&self) -> (f32, f32) {
-        if !self.shared_pill() || !self.sections.iter().any(|s| s.rows.iter().any(|r| r.disabled || r.danger)) {
-            return (0.0, 0.0);
+    /// The share of the shared pill's travel that sits on rows `matches` picks, by the coverage rule
+    /// the ink follows ([`Self::pill_cover`]); 0 when no row matches or no shared pill is drawn.
+    fn row_cover(&self, matches: impl Fn(&Row) -> bool) -> f32 {
+        if !self.shared_pill() || !self.sections.iter().any(|s| s.rows.iter().any(&matches)) {
+            return 0.0;
         }
-        let mut ghost = 0.0f32;
-        let mut danger = 0.0f32;
+        let mut sum = 0.0f32;
         self.walk(|cy, gi, _| {
             if gi >= 0 {
                 let row = self.rows_at(gi);
-                if row.disabled {
-                    ghost += self.pill_cover(cy, row.height_in(self.tall_row_h()));
-                } else if row.danger {
-                    danger += self.pill_cover(cy, row.height_in(self.tall_row_h()));
+                if matches(row) {
+                    sum += self.pill_cover(cy, row.height_in(self.tall_row_h()));
                 }
             }
         });
-        (ghost.clamp(0.0, 1.0), danger.clamp(0.0, 1.0))
+        sum.clamp(0.0, 1.0)
     }
 
     fn focus_fill(&self) -> [f32; 4] {
-        let (ghost, danger) = self.styled_pill_cover();
+        let danger = self.row_cover(|row| row.danger && !row.disabled);
         let fill = Self::covered_color(crate::ACCENT, theme::DANGER, danger);
-        Self::covered_color(fill, theme::OVERLAY_FOCUS_PILL, ghost)
+        Self::covered_color(fill, theme::OVERLAY_FOCUS_PILL, self.ghost_cover())
     }
 
     fn covered_color(rest: [f32; 4], focused: [f32; 4], cover: f32) -> [f32; 4] {
@@ -2110,7 +2116,7 @@ impl TableView {
                         (text_right - content_x).max(0.0),
                         baseline - cap_top,
                     );
-                    let (header_w, accessory_w) = Self::header_columns(sec, frame.w, measure, 1.0);
+                    let (header_w, accessory_w) = self.header_columns(sec, frame.w, measure, 1.0);
                     draw_caps_label(p, header_band, &sec.header, header_w, self.header_ink, tracking, measure);
                     // trailing accessory, one rung down and on the header's own baseline. Elided,
                     // because it is the run that gives way (see `Section::accessory`).
@@ -2205,11 +2211,11 @@ impl TableView {
             // a disabled row keeps its soft ink under the pill (the ghost): secondary, not near-black
             let base = if row.disabled {
                 on_pill(theme::DISABLED.label, theme::TEXT_SECONDARY)
+            } else if row.danger {
+                on_pill(theme::CONTROL_DANGER_IDLE_INK, theme::TEXT_PRIMARY)
             } else if row.moving == RowMove::Waiting {
                 // another row is being moved: this one reads in secondary ink until it is dropped
                 on_pill(theme::TEXT_SECONDARY, ink)
-            } else if row.danger {
-                on_pill(theme::CONTROL_DANGER_IDLE_INK, theme::TEXT_PRIMARY)
             } else {
                 on_pill(if row.dim { dimc } else { white }, ink)
             };
@@ -2852,19 +2858,21 @@ mod tests {
             ("short", "a handle also long enough to matter here"),
             ("S", ""),
         ];
-        for (header, accessory) in cases {
-            let sec = Section::new(header).accessory(accessory);
-            let (header_w, accessory_w) = TableView::header_columns(&sec, frame_w, &FixtureMeasure, 1.0);
-            let span = frame_w - 2.0 * CONTENT_X;
-            assert!(header_w >= 0.0 && accessory_w >= 0.0, "{header:?}/{accessory:?}: negative column");
-            if accessory.is_empty() {
-                assert_eq!(accessory_w, 0.0);
-                continue;
+        for table in [TableView::new(), TableView::page()] {
+            for (header, accessory) in cases {
+                let sec = Section::new(header).accessory(accessory);
+                let (header_w, accessory_w) = table.header_columns(&sec, frame_w, &FixtureMeasure, 1.0);
+                let span = frame_w - 2.0 * CONTENT_X;
+                assert!(header_w >= 0.0 && accessory_w >= 0.0, "{header:?}/{accessory:?}: negative column");
+                if accessory.is_empty() {
+                    assert_eq!(accessory_w, 0.0);
+                    continue;
+                }
+                assert!(
+                    header_w + ACCESSORY_GAP + accessory_w <= span + 0.01,
+                    "{header:?}/{accessory:?}: header_w={header_w} + gap + accessory_w={accessory_w} overruns the {span}px band — they would overlap",
+                );
             }
-            assert!(
-                header_w + ACCESSORY_GAP + accessory_w <= span + 0.01,
-                "{header:?}/{accessory:?}: header_w={header_w} + gap + accessory_w={accessory_w} overruns the {span}px band — they would overlap",
-            );
         }
     }
 
@@ -3732,5 +3740,47 @@ mod tests {
         assert!((readout_edge(true) - (text_right - ACCESSORY_ICON_W - theme::space::SM)).abs() < 0.5);
         let (l, r) = crate::icons::ink_x(crate::icons::Icon::Chevron);
         assert!((readout_edge(false) - (text_right - (r - l) * ACCESSORY_ICON_W - ACCESSORY_GAP)).abs() < 0.5);
+    }
+
+    #[test]
+    fn board_server_header_with_remote_accessory_does_not_elide_when_it_fits() {
+        let _serial = plx_base::testlock::serial();
+        let m = &plx_base::fontcov::advances::ShippedMeasure;
+        let frame_w = crate::route_screen::RouteLayout::screen().sectioned_table().w;
+        let mut t = TableView::page();
+        t.set_sections(
+            vec![Section::new("SRV-WEST")
+                .server_header()
+                .accessory("Remote \u{b7} friend")
+                .server_accessory()
+                .accessory_app_prefix("Remote \u{b7}")
+                .row(Row::new("Shared Films").server_label())],
+            0,
+            false,
+        );
+        assert!(
+            t.fit_report(frame_w, m, fit::HEADROOM).is_empty(),
+            "unexpected fit issues on frame_w={frame_w}: {:?}",
+            t.fit_report(frame_w, m, fit::HEADROOM),
+        );
+        let runs = crate::draw_census::capture_runs(|| {
+            t.draw(crate::Painter::recording(), Rect::new(0.0, 0.0, frame_w, 300.0), m);
+        });
+        assert!(
+            runs.iter().any(|r| r.text == "SRV-WEST"),
+            "expected untruncated SRV-WEST header, got {:?}",
+            runs.iter().map(|r| &r.text).collect::<Vec<_>>(),
+        );
+        assert!(
+            runs.iter().any(|r| r.text == "Remote \u{b7} friend"),
+            "expected untruncated accessory, got {:?}",
+            runs.iter().map(|r| &r.text).collect::<Vec<_>>(),
+        );
+        assert!(
+            t.fit_report(t.measured_width(m), m, fit::HEADROOM).is_empty(),
+            "unexpected fit issues at measured_width={}: {:?}",
+            t.measured_width(m),
+            t.fit_report(t.measured_width(m), m, fit::HEADROOM),
+        );
     }
 }

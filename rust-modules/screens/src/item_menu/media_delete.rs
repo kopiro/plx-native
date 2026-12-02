@@ -2,12 +2,17 @@
 use super::*;
 use crate::registry::{MediaDeleteRequest, ScreenInputsLike};
 use plx_plex::plex::DeleteResult;
-use plx_ui::screen::{Activate, AxisMask, DrawFrame, EdgeRule, ElemKind, GroupKind, Hover, Seat, Stop};
-use plx_ui::decision_alert::{Answers, Choice, DecisionAlert};
+use plx_ui::decision_alert::{AlertAnswers, Answers, Choice, DecisionAlert};
+use plx_ui::screen::{Activate, AxisMask, EdgeRule, ElemKind, GroupKind, Hover, Seat, Stop};
 use plx_os::i18n::msg;
 
 const CANCEL: u32 = 240;
 const DELETE: u32 = 241;
+
+/// **The confirmation's answers as an accessibility id names them** (`alert.cancel` / `alert.delete`),
+/// the shared projection every host of a `DecisionAlert` answers its a11y hooks from, so the
+/// destructive answer has one name wherever it is asked and no host writes a second table of ids.
+const DELETE_ANSWERS: AlertAnswers = AlertAnswers::new(GroupId(1), CANCEL, DELETE, "cancel", "delete");
 
 pub(super) struct DeleteUi {
     pub request: Option<MediaDeleteRequest>,
@@ -21,19 +26,15 @@ pub(super) struct DeleteUi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::tests::{HostFixture, with_cx};
+    use super::super::tests::{HostFixture, tick, with_cx};
     use plx_machine::machine::{InputEvent, InstanceId, MachineId, PressId, Source, Tick};
 
-    fn pending() -> DeleteUi {
+    fn question() -> DeleteUi {
         let mut ui = DeleteUi::new();
         ui.title = "Disposable movie".into();
         ui.request = Some(MediaDeleteRequest { sid: plx_plex::plex::ServerId::UNSET,
             rk: "42".into(), kind: 0, show_rk: String::new(), profile: 7,
             key: plx_plex::plex::ClientKey { instance: 1, token: 2, grant: 3 } });
-        ui
-    }
-    fn question() -> DeleteUi {
-        let mut ui = pending();
         ui.open();
         ui
     }
@@ -44,7 +45,7 @@ mod tests {
     fn send(ui: &mut DeleteUi, ev: &ScreenEvent<HostFixture>, elem: u32) -> (bool, usize) {
         with_cx(|base| {
             let cx = Cx { views: base.views, tick: base.tick, measure: base.measure, press: base.press,
-                modal: base.modal, page_image: base.page_image, hold_hint: base.hold_hint,
+                modal: Default::default(), page_image: Default::default(), hold_hint: Default::default(),
                 owner: base.owner, focus: plx_machine::machine::FocusRead {
                     current: Some(FocusKey { entry: EntryId(7), elem }), ..Default::default() } };
             let mut out = Vec::new();
@@ -90,38 +91,143 @@ mod tests {
         assert_eq!(ui.phase, 2);
     }
 
-    #[test]
-    fn the_detail_menu_only_offers_delete() {
-        let _guard = plx_base::testlock::serial();
-        let arg = ItemMenuArg { sid: plx_plex::plex::ServerId::UNSET, rk: "42".into(),
-            kind: ItemMenuKind::Detail { kind: 0, title: "Disposable movie".into(),
-                show_rk: String::new(), rows: vec![], opener: plx_machine::machine::InstanceId(1) },
+    fn hero_arg(rows: Vec<HeroCtl>) -> ItemMenuArg {
+        // `rk` is what the hero's Play acts on (a show page's next-up episode); Delete names the page's show.
+        ItemMenuArg { sid: plx_plex::plex::ServerId::UNSET, rk: "on-deck".into(),
+            kind: ItemMenuKind::HeroOverflow { rows, opener: InstanceId(4), page: "42".into(),
+                delete: Some(crate::registry::HeroDelete { rk: "42".into(), kind: 1,
+                    title: "Disposable show".into(), show_rk: String::new() }) },
             host: EntryId(1), focus: None, anchor: [0; 4], loaded_episode: false,
-            from_home: false, catalog: None, watchlist: None };
-        let mut menu = ItemMenuScreen::new(EntryId(7), arg);
-        menu.deletion = pending();
-        with_cx(|cx| menu.build_rows(<HostFixture as crate::registry::MetadataLike>::metadata(cx), DeckPress::Details));
-        assert!(matches!(menu.menu.form().binding_at(0), Some(binding) if binding.id == ItemRow::Delete));
-        assert!(menu.menu.form().binding_at(1).is_none());
-        assert!(!menu.deletion.visible());
+            from_home: false, catalog: None, watchlist: None }
+    }
+
+    /// The hero's … holds the round buttons' overflow rows and then Delete, which names the page's own item.
+    #[test]
+    fn the_hero_overflow_ends_with_delete_for_the_pages_item() {
+        let _guard = plx_base::testlock::serial();
+        for rows in [Vec::new(), vec![HeroCtl::Restart, HeroCtl::Version]] {
+            let mut menu = ItemMenuScreen::new(EntryId(7), hero_arg(rows.clone()));
+            let mut inputs = crate::registry::ScreenInputs::default();
+            inputs.deletable = std::sync::Arc::new(vec![(plx_plex::plex::ServerId::UNSET,
+                plx_plex::plex::ClientKey { instance: 1, token: 2, grant: 3 })]);
+            with_cx(|cx| menu.deletion.capture(&menu.arg, <HostFixture as crate::registry::MetadataLike>::metadata(cx), &inputs));
+            let req = menu.deletion.request.clone().expect("deletion is offered on this server");
+            assert_eq!((req.rk.as_str(), req.kind), ("42", 1), "the page's show, not the next-up episode");
+            with_cx(|cx| menu.build_rows(<HostFixture as crate::registry::MetadataLike>::metadata(cx), DeckPress::Details));
+            for (i, ctl) in rows.iter().enumerate() {
+                assert!(matches!(menu.form().binding_at(i), Some(binding) if binding.id == ItemRow::Hero(*ctl)));
+            }
+            assert!(matches!(menu.form().binding_at(rows.len()), Some(binding) if binding.id == ItemRow::Delete));
+            assert!(menu.form().binding_at(rows.len() + 1).is_none());
+        }
+    }
+
+    /// Without the server's permission the hero's … offers no Delete, whatever the page captured.
+    #[test]
+    fn the_hero_overflow_offers_no_delete_without_permission() {
+        let _guard = plx_base::testlock::serial();
+        let mut menu = ItemMenuScreen::new(EntryId(7), hero_arg(vec![HeroCtl::Restart, HeroCtl::Version]));
+        with_cx(|cx| menu.deletion.capture(&menu.arg, <HostFixture as crate::registry::MetadataLike>::metadata(cx), cx.views));
+        assert!(menu.deletion.request.is_none());
+    }
+
+    /// **The confirmation names its answers.** While the sheet is up its two answers are the page's
+    /// only elements and they are `alert.cancel` / `alert.delete` — the shared `AlertAnswers`
+    /// projection every other `DecisionAlert` host answers from — so the destructive path is
+    /// pressable by name, not only by its raw element number. The waiting and error cards offer ONE
+    /// answer, so they advertise no Delete slot, and the menu's own rows answer again once it closes.
+    #[test]
+    fn the_confirmation_names_its_answers_and_the_rows_return_when_it_closes() {
+        use plx_ui::fixture::FixtureMeasure;
+        use plx_machine::machine::{FocusRead, InputOwner, PressRead};
+        let _guard = plx_base::testlock::serial();
+        let path = |id: &str| plx_ui::a11y::A11yPath::parse_relative(id).expect("a relative id");
+        let mut menu = ItemMenuScreen::new(EntryId(7), hero_arg(Vec::new()));
+        let mut inputs = crate::registry::ScreenInputs::default();
+        inputs.deletable = std::sync::Arc::new(vec![(plx_plex::plex::ServerId::UNSET,
+            plx_plex::plex::ClientKey { instance: 1, token: 2, grant: 3 })]);
         with_cx(|cx| {
+            menu.deletion.capture(&menu.arg, <HostFixture as crate::registry::MetadataLike>::metadata(cx), &inputs);
+            menu.build_rows(<HostFixture as crate::registry::MetadataLike>::metadata(cx), DeckPress::Details);
+        });
+        // One event as the dispatcher delivers it, with the ring on `elem` and the server's
+        // permission in the frame's inputs (what `with_cx`'s default inputs do not carry).
+        let on = |menu: &mut ItemMenuScreen, elem: u32, ev: &ScreenEvent<HostFixture>| {
+            let measure = FixtureMeasure;
+            let cx = Cx { views: &inputs, tick: Tick::default(), measure: &measure,
+                press: PressRead::default(), modal: Default::default(), page_image: Default::default(),
+                hold_hint: Default::default(), owner: InputOwner::Entry(EntryId(7)),
+                focus: FocusRead { current: Some(FocusKey { entry: EntryId(7), elem }), ..Default::default() } };
             let mut out = Vec::new();
             let mut present = plx_machine::present::Present::new();
-            menu.step(&ScreenEvent::Activate(ItemRow::Delete.focus_key()), cx,
-                &mut Effects::new(&mut out, MachineId::Instance(InstanceId(8)), &mut present));
-            assert!(out.is_empty(), "activating Delete must not submit a request");
-            assert!(menu.deletion.visible());
-            let key = FocusKey { entry: EntryId(7), elem: ItemRow::Delete.focus_key() };
-            assert_eq!(<ItemMenuScreen as Focusable<HostFixture>>::reconcile(&menu, key, cx).elem, CANCEL);
+            let mut fx = Effects::new(&mut out, MachineId::Instance(InstanceId(8)), &mut present);
+            <ItemMenuScreen as Machine<HostFixture>>::step(menu, ev, &cx, &mut fx);
+        };
+        let listed = |menu: &ItemMenuScreen, g: GroupId| with_cx(|cx| {
+            let mut elems = Vec::new();
+            Focusable::<HostFixture>::a11y_elems(menu, g, cx, &mut elems);
+            elems
         });
+        menu.deletion.open();
+        with_cx(|cx| {
+            plx_ui::a11y::conform::<HostFixture, _>(&menu, cx);
+            for (id, elem) in [("alert.cancel", CANCEL), ("alert.delete", DELETE)] {
+                assert_eq!(Focusable::<HostFixture>::a11y_find(&menu, &path(id), cx), Some(elem), "{id}");
+                let a = Focusable::<HostFixture>::a11y(&menu, &elem, cx).expect("an answer projects");
+                assert_eq!(a.path, path(id));
+                assert_eq!(a.role, plx_ui::a11y::Role::Button);
+            }
+            assert_eq!(Focusable::<HostFixture>::a11y_find(&menu, &path("delete"), cx), None,
+                "the menu's own Delete row is under the modal");
+        });
+        assert!(listed(&menu, GroupId(0)).is_empty(), "the page beneath a modal owns no element");
+        assert_eq!(listed(&menu, GroupId(1)), [CANCEL, DELETE]);
+
+        // OK on Delete: the waiting card, then the server's refusal. Each offers ONE answer, so
+        // neither advertises a Delete slot.
+        on(&mut menu, DELETE, &ScreenEvent::PressCommit(PressId(0)));
+        assert_eq!(menu.deletion.phase, 2);
+        let one_answer = |menu: &ItemMenuScreen| {
+            with_cx(|cx| {
+                plx_ui::a11y::conform::<HostFixture, _>(menu, cx);
+                assert_eq!(Focusable::<HostFixture>::a11y_find(menu, &path("alert.delete"), cx), None);
+                assert_eq!(Focusable::<HostFixture>::a11y_find(menu, &path("alert.cancel"), cx), Some(CANCEL));
+            });
+            assert_eq!(listed(menu, GroupId(1)), [CANCEL], "a one-answer card has no Delete slot");
+        };
+        one_answer(&menu);
+        on(&mut menu, CANCEL, &ScreenEvent::App(crate::registry::AppMsg::MediaDelete(Some(DeleteResult::Forbidden))));
+        assert_eq!(menu.deletion.phase, 3);
+        one_answer(&menu);
+
+        // BACK closes it; once the sheet is gone the menu's rows answer again.
+        on(&mut menu, CANCEL, &key(Key::Back));
+        let mut ms = 0;
+        tick(&mut menu, &mut ms, 120);
+        assert!(!menu.deletion.visible());
+        with_cx(|cx| {
+            plx_ui::a11y::conform::<HostFixture, _>(&menu, cx);
+            assert_eq!(Focusable::<HostFixture>::a11y_find(&menu, &path("delete"), cx),
+                Some(ItemRow::Delete.focus_key()), "the menu's Delete row is back");
+            for id in ["alert.cancel", "alert.delete"] {
+                assert_eq!(Focusable::<HostFixture>::a11y_find(&menu, &path(id), cx), None, "{id}");
+            }
+        });
+        assert!(listed(&menu, GroupId(1)).is_empty());
     }
 }
 impl DeleteUi {
     pub fn new() -> Self { Self { request: None, title: String::new(), alert: DecisionAlert::new(), phase: 0, result: None } }
     pub fn capture(&mut self, arg: &ItemMenuArg, meta: plx_data::metadata::MetadataView<'_>, inputs: &crate::registry::ScreenInputs) {
         let Some((_, key)) = inputs.deletable.iter().find(|(sid, _)| *sid == arg.sid) else { return };
+        // The target is the menu's own item, except under the Detail hero's …, whose `rk` is what Play
+        // acts on (a show page's next-up episode): there it is the page's item the page captured.
+        let mut rk = arg.rk.clone();
         let (kind, title, show_rk) = match &arg.kind {
-            ItemMenuKind::Detail { kind, title, show_rk, .. } => (*kind, title.clone(), show_rk.clone()),
+            ItemMenuKind::HeroOverflow { delete: Some(subject), .. } => {
+                rk = subject.rk.clone();
+                (subject.kind, subject.title.clone(), subject.show_rk.clone())
+            }
             ItemMenuKind::Card { row, .. } if (0..=3).contains(&row.kind) =>
                 (row.kind, row.title.clone(), row.show_rk.clone()),
             ItemMenuKind::Episode { .. } => {
@@ -136,8 +242,8 @@ impl DeleteUi {
             }
             _ => return,
         };
-        if arg.rk.is_empty() || title.is_empty() { return; }
-        self.request = Some(MediaDeleteRequest { sid: arg.sid, rk: arg.rk.clone(), kind, show_rk,
+        if rk.is_empty() || title.is_empty() { return; }
+        self.request = Some(MediaDeleteRequest { sid: arg.sid, rk, kind, show_rk,
             profile: inputs.profile.generation, key: *key });
         self.title = title;
     }
@@ -159,6 +265,9 @@ impl DeleteUi {
         self.alert.open_card(msg::browse_delete_failed_c(), vec![Cow::Borrowed(body)], Answers::One);
     }
     pub fn visible(&self) -> bool { self.alert.visible() }
+    /// The open card's answers, counted by the card that is up: the waiting and terminal-error
+    /// cards offer ONE answer, so they name no Delete slot ([`AlertAnswers::counted`]).
+    pub fn alert_answers(&self) -> AlertAnswers { DELETE_ANSWERS.counted(self.alert.answers()) }
     pub fn cancel_key(&self, entry: EntryId) -> FocusKey<u32> { FocusKey { entry, elem: CANCEL } }
     pub fn reconcile(&self, entry: EntryId, want: FocusKey<u32>) -> FocusKey<u32> {
         if self.group_of(want.elem).is_some() { want } else { self.cancel_key(entry) }
