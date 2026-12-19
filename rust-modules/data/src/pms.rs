@@ -387,6 +387,9 @@ pub struct PmsState {
     fanout: crate::stores::fanout::Fanout,
     /// A Continue Watching move waiting for the servers whose lanes it had to read.
     deck_ask: Option<DeckAsk>,
+    /// Monotonic landing epoch for the merged Continue Watching row (`HubRow::epoch` for
+    /// `"home.continue"`), bumped whenever a deck move commits so `ShelfPaging` settles its flight.
+    deck_epoch: u32,
     /// The rows (catalog order, inclusive) the screen holds cards for; see [`HOLD_ROWS`].
     hold: (usize, usize),
     /// Moves whenever a quiet read stages an answer, so a held verdict is keyed on what it judged.
@@ -440,6 +443,7 @@ impl Default for PmsState {
             catalog_gen: 0,
             fanout: Default::default(),
             deck_ask: None,
+            deck_epoch: 0,
             hold: (0, HOLD_ROWS - 1),
             staged_gen: 0,
             publish_memo: None,
@@ -766,6 +770,11 @@ struct HubRow {
     offset: usize,
     #[serde(default)]
     more: bool,
+    /// **This row is EPISODES, so Home draws it as landscape stills** (`RowStyle::EPISODE`) rather
+    /// than portrait posters (`RowStyle::HOME`) — matching the Library Recommended page's rule
+    /// (`browse::section_hubs::Shelf::landscape`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    landscape: bool,
     /// The row's landing count ([`Shelf::epoch`]); not recorded.
     #[serde(skip)]
     epoch: u32,
@@ -823,8 +832,50 @@ impl HubsSnapshot {
     }
 
     pub fn view(&self) -> HubsView<'_> {
-        HubsView { data: &self.data, generation: self.generation, state: self.state, extra: None }
+        HubsView {
+            data: &self.data,
+            catalog_gen: CatalogGen::new(self.generation),
+            extra_revision: None,
+            state: self.state,
+            extra: None,
+        }
     }
+}
+
+/// Generation of `HubsStore`'s own published catalog (`state.catalog_gen`), excluding any borrowed
+/// `with_shelf` revisions composed on top by a host view. Store-addressed commands (`HubsCmd::Page`)
+/// carry this type so a composed view revision can never be mistaken for `state.catalog_gen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CatalogGen(u32);
+
+impl CatalogGen {
+    pub const fn raw(self) -> u32 { self.0 }
+    pub(crate) const fn new(raw: u32) -> Self { Self(raw) }
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn from_raw_for_test(raw: u32) -> Self { Self(raw) }
+}
+
+/// Row index within `HubsStore`'s own published catalog (`0..catalog_hub_count()`), excluding any
+/// borrowed `with_shelf` row spliced into `HubsView`. Store-addressed commands (`HubsCmd::Hold`,
+/// `HubsCmd::Publish`) carry this type so view-space row indices cannot be sent unmapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CatalogRow(usize);
+
+impl CatalogRow {
+    pub const fn index(self) -> usize { self.0 }
+    pub(crate) const fn new(index: usize) -> Self { Self(index) }
+    #[cfg(any(test, feature = "test-support"))]
+    pub const fn from_index_for_test(index: usize) -> Self { Self(index) }
+}
+
+/// Full identity of what a `HubsView` projects on screen: the underlying store's [`CatalogGen`] plus
+/// the optional borrowed `with_shelf` revision (`Some(rev)` whenever `with_shelf` was composed, even
+/// when its `items` slice is empty). Using a product key instead of adding revisions together avoids
+/// wrap/toggle aliasing when one store advances while the other turns off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HubsViewKey {
+    pub catalog: CatalogGen,
+    pub extra: Option<u32>,
 }
 
 /// Frame-borrowed Home data. Every reference is tied to the retained publication, not a static
@@ -832,7 +883,8 @@ impl HubsSnapshot {
 #[derive(Clone, Copy)]
 pub struct HubsView<'a> {
     data: &'a Arc<HomeCatalog>,
-    pub generation: u32,
+    catalog_gen: CatalogGen,
+    extra_revision: Option<u32>,
     pub state: HubState,
     extra: Option<ExtraShelf<'a>>,
 }
@@ -851,6 +903,9 @@ pub struct HubRef<'a> {
     /// Server offset of the current window, used to request an earlier page.
     pub offset: usize,
     pub more: bool,
+    /// **This row is EPISODES, so Home draws it as landscape stills** rather than portrait posters
+    /// (`RowStyle::EPISODE` + `StillFooter::Shelf`), matching `browse::section_hubs::Shelf::landscape`.
+    pub landscape: bool,
     /// Page reads landed on this row, one that changed nothing included: what tells the screen an
     /// ask was answered when `items` and `more` did not move (`plx_ui::cards::CardSource::page_epoch`).
     pub epoch: u32,
@@ -888,7 +943,7 @@ pub struct HeroRef<'a> {
 impl<'a> HubsView<'a> {
     /// Borrow an independently owned shelf without changing the retained catalog or hero pool.
     pub fn with_shelf(mut self, id: &'a str, title: &'a str, items: &'a [Arc<PmsMovie>], revision: u32) -> Self {
-        self.generation = self.generation.wrapping_add(revision);
+        self.extra_revision = Some(revision);
         self.extra = None;
         if !items.is_empty() {
             let at = self.data.live_tv_at.unwrap_or(self.data.hubs.len()).min(self.data.hubs.len());
@@ -896,25 +951,61 @@ impl<'a> HubsView<'a> {
         }
         self
     }
+
+    /// Generation of the underlying `HubsStore` catalog (`state.catalog_gen`), excluding any
+    /// borrowed `with_shelf` revision. Use this for store-addressed commands (`HubsCmd::Page::seen`).
+    pub fn catalog_generation(self) -> CatalogGen { self.catalog_gen }
+
+    /// Product key `(catalog, extra)` of what this view projects, for screen sync invalidation.
+    pub fn view_key(self) -> HubsViewKey {
+        HubsViewKey { catalog: self.catalog_gen, extra: self.extra_revision }
+    }
+
+    /// Number of shelves owned by `HubsStore` itself, excluding any borrowed `with_shelf`.
+    pub fn catalog_hub_count(self) -> usize { self.data.hubs.len() }
+
+    /// Maps a view row index (`0..hub_count()`) to its [`CatalogRow`] in `HubsStore`'s published
+    /// catalog (`0..catalog_hub_count()`), or `None` for a borrowed `with_shelf` row or out of bounds.
+    pub fn catalog_hub_index(self, index: usize) -> Option<CatalogRow> {
+        let index = if let Some(extra) = self.extra {
+            if index == extra.at { return None; }
+            if index > extra.at { index - 1 } else { index }
+        } else { index };
+        (index < self.data.hubs.len()).then_some(CatalogRow::new(index))
+    }
+
+    /// Nearest catalog row for a visible or focused `view_row` when no catalog row is directly on
+    /// screen (for example when only the borrowed `with_shelf` row is visible at the bottom).
+    pub fn nearest_catalog_row(self, view_row: usize) -> Option<CatalogRow> {
+        if self.data.hubs.is_empty() { return None; }
+        if let Some(row) = self.catalog_hub_index(view_row) { return Some(row); }
+        Some(CatalogRow::new(view_row.min(self.data.hubs.len() - 1)))
+    }
+
+    /// Clamps a `(lo, hi)` catalog index pair into typed [`CatalogRow`] bounds for `HubsCmd::Hold`.
+    pub fn catalog_hold_band(self, (lo, hi): (usize, usize)) -> Option<(CatalogRow, CatalogRow)> {
+        if self.data.hubs.is_empty() { return None; }
+        let last = self.data.hubs.len() - 1;
+        let lo = lo.min(last);
+        Some((CatalogRow::new(lo), CatalogRow::new(hi.clamp(lo, last))))
+    }
+
     pub fn hub_count(self) -> usize { self.data.hubs.len() + usize::from(self.extra.is_some()) }
     pub fn hero_count(self) -> usize { self.data.heroes.len() }
     pub fn hub(self, index: usize) -> Option<HubRef<'a>> {
-        let index = if let Some(extra) = self.extra {
-            if index == extra.at {
-                return Some(HubRef {
-                    identity: Some(HubIdentity::Identifier { sid: extra.items[0].sid, id: extra.id, key: "" }),
-                    title: extra.title, source: "", total: extra.items.len(), items: extra.items,
-                    offset: 0, more: false, epoch: extra.revision,
-                });
-            }
-            if index > extra.at { index - 1 } else { index }
-        } else { index };
-        let row = self.data.hubs.get(index)?;
+        if let Some(extra) = self.extra.filter(|extra| index == extra.at) {
+            return Some(HubRef {
+                identity: Some(HubIdentity::Identifier { sid: ServerId::UNSET, id: extra.id, key: "" }),
+                title: extra.title, source: "", total: extra.items.len(), items: extra.items,
+                offset: 0, more: false, landscape: false, epoch: extra.revision,
+            });
+        }
+        let row = self.data.hubs.get(self.catalog_hub_index(index)?.index())?;
         let end = row.start.checked_add(row.len)?;
         Some(HubRef {
             identity: stable_hub_identity(row, &self.data.items),
             title: &row.title, source: &row.source, total: row.total,
-            offset: row.offset, more: row.more, epoch: row.epoch,
+            offset: row.offset, more: row.more, landscape: row.landscape, epoch: row.epoch,
             items: self.data.items.get(row.start..end)?,
         })
     }
@@ -1189,6 +1280,61 @@ struct Shelf {
     /// ([`admit`] decides it).
     #[serde(default, skip_serializing_if = "ShelfLibrary::is_unknown")]
     library: ShelfLibrary,
+    /// Whether this row is an all-episodes shelf drawn as landscape stills ([`ShelfShape`]).
+    /// Decided at projection from the first page's items (before the ring can release the row) and
+    /// preserved across ring release and page reads, like [`Self::library`].
+    #[serde(default, skip_serializing_if = "ShelfShape::is_unknown")]
+    shape: ShelfShape,
+}
+
+/// **Whether a Home row is EPISODES (landscape stills) or portrait posters**: three states, not a
+/// bare `bool`, so a recording that predates the field (`Unknown`) is distinguished from a row
+/// projection decided is portrait (`Portrait`) and never re-decided from a paged window.
+///
+/// Decided by the shared [`is_episode_hub`] rule (which `browse::section_hubs::is_episode_shelf`
+/// also delegates to): `Recently Added` hubs are kept `Portrait` by hub identifier even when page 1
+/// holds only episodes, and every other non-empty hub is `Landscape` iff all of its first-page
+/// items are episodes (`KIND_EPISODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum ShelfShape {
+    #[default]
+    Unknown,
+    Portrait,
+    Landscape,
+}
+
+/// **Is this hub an episode-only shelf (drawn as 16:9 landscape stills)?**
+///
+/// Shared by Home (`pms`) and Library > Recommended (`browse::section_hubs`):
+/// - `Recently Added` hubs (`home.television.recent`, `tv.recentlyadded.<id>`, …) stay portrait
+///   even when their first page happens to hold only single episodes, because PMS mixes shows,
+///   seasons and single episodes in them — a season on page 2 would otherwise land in a 16:9
+///   episode slot, and adding a season later would flip the row's shape.
+/// - Every other hub is landscape iff it is non-empty and ALL of its items are episodes
+///   (`KIND_EPISODE`), so a mixed row never puts a movie or season poster in a landscape slot.
+pub(crate) fn is_episode_hub<'a>(hub_id: &str, items: impl IntoIterator<Item = &'a PmsMovie>) -> bool {
+    if plx_plex::plex::hub_title::is_recently_added_hub(hub_id) {
+        return false;
+    }
+    let mut any = false;
+    for m in items {
+        any = true;
+        if m.kind != KIND_EPISODE {
+            return false;
+        }
+    }
+    any
+}
+
+impl ShelfShape {
+    fn projected(hub_id: &str, items: &[Arc<PmsMovie>]) -> Self {
+        if is_episode_hub(hub_id, items.iter().map(|m| &**m)) {
+            Self::Landscape
+        } else {
+            Self::Portrait
+        }
+    }
+    fn is_unknown(&self) -> bool { *self == Self::Unknown }
 }
 
 /// **Which library a Home row belongs to**: three states, not a number with a sentinel.
@@ -1250,6 +1396,18 @@ impl Shelf {
     fn decide_library(&mut self) {
         if self.library == ShelfLibrary::Unknown {
             self.library = ShelfLibrary::projected(&self.hub_id, &self.key, &self.items);
+        }
+    }
+    fn decide_shape(&mut self) {
+        if self.shape == ShelfShape::Unknown && !self.items.is_empty() {
+            self.shape = ShelfShape::projected(&self.hub_id, &self.items);
+        }
+    }
+    fn is_landscape(&self) -> bool {
+        match self.shape {
+            ShelfShape::Landscape => true,
+            ShelfShape::Portrait => false,
+            ShelfShape::Unknown => is_episode_hub(&self.hub_id, self.items.iter().map(|m| &**m)),
         }
     }
 }
@@ -1366,7 +1524,7 @@ fn run_page_cmd(state: &mut PmsState, adapter: &PmsAdapter, scope: &BrowseScope,
         // The asker read a window that a landing has since replaced: where its focus stood in
         // the old one says nothing about the new one, and moving that would slide the cards from
         // under a focus that is nowhere near the edge.
-        HubsCmd::Page { seen, .. } if seen != state.catalog_gen => {}
+        HubsCmd::Page { seen, .. } if seen.raw() != state.catalog_gen => {}
         HubsCmd::Page { id, before, .. } if id == DECK_ID => {
             sync_roster_with_scope(state, scope);
             endpoints = request_deck_page(state, adapter, before, scope, launch);
@@ -1410,7 +1568,7 @@ fn fetch_row(sid: ServerId, page: &PageQuery, current: Option<&Shelf>, minimum_e
     let state = current.map(|shelf| shelf.row.clone()).unwrap_or_default();
     let (rows, info, state) = paging::read_row(sid, &ask, current.map(shelf_window), state, minimum_end, list, many)?;
     let (positions, items) = rows.into_iter().unzip();
-    Some(SourceBuild { cw: Vec::new(), lane: Default::default(), shelves: vec![Shelf { library: ShelfLibrary::Unknown, epoch: 0,
+    Some(SourceBuild { cw: Vec::new(), lane: Default::default(), shelves: vec![Shelf { library: ShelfLibrary::Unknown, shape: ShelfShape::Unknown, epoch: 0,
         title: String::new(), hub_id: page.id.clone(), key: page.key.clone(), items, positions,
         total: info.total, offset: info.offset, end: info.end, more: info.more, shown: 0, row: state,
     }] })
@@ -1422,7 +1580,7 @@ fn fetch_kept(sid: ServerId, page: &PageQuery, shelf: &Shelf,
     many: &mut impl FnMut(&[String]) -> Option<plx_plex::plex::MediaContainer>) -> Option<SourceBuild> {
     let items = paging::kept_cards(sid, &shelf.row.kept, &page.hidden, many)?;
     let positions = (shelf.offset..shelf.offset + items.len()).collect();
-    Some(SourceBuild { cw: Vec::new(), lane: Default::default(), shelves: vec![Shelf { library: ShelfLibrary::Unknown, epoch: 0,
+    Some(SourceBuild { cw: Vec::new(), lane: Default::default(), shelves: vec![Shelf { library: ShelfLibrary::Unknown, shape: ShelfShape::Unknown, epoch: 0,
         title: String::new(), hub_id: page.id.clone(), key: page.key.clone(), items, positions,
         total: shelf.total, offset: shelf.offset, end: shelf.end, more: shelf.more, shown: 0,
         row: paging::RowState { kept: Vec::new(), ..shelf.row.clone() },
@@ -1439,7 +1597,7 @@ fn fetch_window(sid: ServerId, page: &PageQuery, current: Option<&Shelf>, minimu
     let (rows, info) = paging::fetch_window(sid, &ask, current.as_ref().map(|(rows, info)| (rows.as_slice(), *info)),
         minimum_end, fetch)?;
     let (positions, items) = rows.into_iter().unzip();
-    Some(SourceBuild { cw: Vec::new(), lane: Default::default(), shelves: vec![Shelf { library: ShelfLibrary::Unknown, epoch: 0,
+    Some(SourceBuild { cw: Vec::new(), lane: Default::default(), shelves: vec![Shelf { library: ShelfLibrary::Unknown, shape: ShelfShape::Unknown, epoch: 0,
         title: String::new(), hub_id: page.id.clone(), key: page.key.clone(), items, positions,
         total: info.total, offset: info.offset, end: info.end, more: info.more, shown: 0, row: Default::default(),
     }] })
@@ -1491,10 +1649,31 @@ enum DeckMove {
     End,
 }
 
+fn deck_edges(
+    lanes: &[&deck::Lane],
+    roster: &[crate::stores::deck_group::Source<'_>],
+    pins: &[(ServerId, i64, bool)],
+    before: bool,
+    after: bool,
+) -> (bool, bool) {
+    let row_visible = |card: &CwItem| {
+        item_pinned(pins, &card.m) && crate::stores::deck_group::keeps(card, roster, pins)
+    };
+    let before = before && (lanes.iter().any(|lane| lane.has_before()) || lanes.iter().any(|lane| {
+        lane.rows.iter().any(|row| row.position < lane.lo && row_visible(row))
+    }));
+    let after = after && (!lanes.iter().all(|lane| lane.done) || lanes.iter().any(|lane| {
+        lane.rows.iter().any(|row| row.position >= lane.hi && row_visible(row))
+    }));
+    (before, after)
+}
+
 fn deck_after(srcs: &[Src], scope: &BrowseScope, before: bool, pages: usize) -> DeckMove {
     let live: Vec<&Src> = srcs.iter().filter(|s| s.last.is_some()).collect();
     let mut lanes: Vec<deck::Lane> = live.iter().filter_map(|s| s.last.as_ref().map(|b| b.lane.clone())).collect();
-    deck::advance(&mut lanes, !before, pages * deck::PAGE);
+    if deck::advance(&mut lanes, !before, pages * deck::PAGE) == 0 {
+        return DeckMove::End;
+    }
     let held: Vec<crate::stores::deck_group::Held> = live.iter().zip(&lanes).map(|(s, lane)| {
         let mut held = s.copies.clone();
         held.feed(lane, &[]);
@@ -1504,6 +1683,7 @@ fn deck_after(srcs: &[Src], scope: &BrowseScope, before: bool, pages: usize) -> 
         .map(|(s, held)| crate::stores::deck_group::Source { held, eligible: s.deck_eligible() }).collect();
     let refs: Vec<&deck::Lane> = lanes.iter().collect();
     let (cards, behind, ahead) = deck::merge_deck(&refs);
+    let (behind, ahead) = deck_edges(&refs, &roster, &scope.pins, behind, ahead);
     let cards = cards.into_iter().map(|(i, c)| (live[i].handle.as_str(), c))
         .filter(|(_, c)| item_pinned(&scope.pins, &c.m)).collect();
     if !crate::stores::deck_group::present(cards, &roster, &scope.pins).is_empty() { DeckMove::Visible }
@@ -1550,10 +1730,16 @@ fn ask_deck(state: &mut PmsState, adapter: &PmsAdapter, before: bool, mut pages:
             // nothing more can be read now (a server that fails or is out): move on what is held
             let moved = if pages == 1 || short.is_empty() { move_deck(&mut srcs, scope, before, pages) } else { Some(false) };
             match moved {
-                Some(_) => {
+                Some(moved) => {
                     let mut build = merge_with_scope(&srcs, scope);
+                    let deck_meta = |hubs: &[HubRow]| hubs.iter().find(|h| h.hub_id == DECK_ID).map(|h| (h.offset, h.more));
+                    if !moved && deck_meta(&published_home(state).hubs) == deck_meta(&build.1) {
+                        state.srcs = srcs;
+                        return endpoints;
+                    }
                     let live_tv_at = live_tv_slot(&srcs, scope, &build.1);
                     state.srcs = srcs;
+                    state.deck_epoch = state.deck_epoch.wrapping_add(1);
                     preserve_heroes(state, &mut build);
                     commit(state, build, live_tv_at);
                     return endpoints;
@@ -1673,6 +1859,7 @@ fn adopt_window(shelf: &mut Shelf, mut refreshed: Shelf, old: &Shelf) {
         refreshed.row.ledger = Some(ledger);
     }
     refreshed.library = shelf.library;
+    refreshed.shape = shelf.shape;
     *shelf = refreshed;
 }
 
@@ -1684,7 +1871,10 @@ fn adopt_window(shelf: &mut Shelf, mut refreshed: Shelf, old: &Shelf) {
 /// whatever the ring released in between. Then what the build replaces hands its rows' descriptors on
 /// ([`carry_descriptors`]); a row's library is the fresh projection's.
 fn admit(old: Option<&SourceBuild>, new: &mut SourceBuild) {
-    for shelf in &mut new.shelves { shelf.decide_library(); }
+    for shelf in &mut new.shelves {
+        shelf.decide_library();
+        shelf.decide_shape();
+    }
     if let Some(old) = old { carry_descriptors(old, new); }
 }
 
@@ -1754,7 +1944,13 @@ fn natural_order(srcs: &[Src], pins: &[(ServerId, i64, bool)]) -> Vec<(usize, us
     for (i, source) in srcs.iter().enumerate() {
         let Some(build) = &source.last else { continue };
         for (j, shelf) in build.shelves.iter().enumerate() {
-            if shelf.released() || shelf.items.iter().any(|m| item_pinned(pins, m)) { order.push((i, j)); }
+            let visible = if shelf.released() {
+                shelf.library.resolve(&shelf.hub_id, &shelf.key)
+                    .is_none_or(|sec| section_pinned(pins, source.sid, sec))
+            } else {
+                shelf.items.iter().any(|m| item_pinned(pins, m))
+            };
+            if visible { order.push((i, j)); }
         }
     }
     order
@@ -2401,6 +2597,7 @@ impl<'a> Projection<'a> {
                 hub_id: hub.hub_identifier.clone(),
                 key: hub.key.clone(),
                 library: ShelfLibrary::projected(&hub.hub_identifier, &hub.key, &items),
+                shape: ShelfShape::projected(&hub.hub_identifier, &items),
                 items, positions,
                 total: hub.total(),
                 offset: 0,
@@ -2587,6 +2784,7 @@ fn merge_with_scope(srcs: &[Src], scope: &BrowseScope) -> HubBuild {
     let (mut cw, deck_offset, deck_more): (Vec<(&str, &CwItem)>, usize, bool) =
         if !lanes.is_empty() && lanes.iter().all(|lane| lane.placed) {
             let (cards, before, after) = deck::merge_deck(&lanes);
+            let (before, after) = deck_edges(&lanes, &roster, pins, before, after);
             let offset = if before { lanes.iter().map(|lane| lane.lo).sum::<usize>().max(1) } else { 0 };
             let cards = cards.into_iter().map(|(i, c)| (live[i].0, c)).filter(|(_, c)| item_pinned(pins, &c.m)).collect();
             (crate::stores::deck_group::present(cards, &roster, pins), offset, after)
@@ -2616,7 +2814,7 @@ fn merge_with_scope(srcs: &[Src], scope: &BrowseScope) -> HubBuild {
             total: 0,
             start: 0,
             len: new_cat.len(),
-            offset: deck_offset, more: deck_more, epoch: 0,
+            offset: deck_offset, more: deck_more, landscape: false, epoch: 0,
         });
     }
 
@@ -2669,7 +2867,7 @@ fn merge_with_scope(srcs: &[Src], scope: &BrowseScope) -> HubBuild {
             total: sh.total,
             start,
             len: new_cat.len() - start,
-            offset: sh.offset, more: sh.more, epoch: sh.epoch,
+            offset: sh.offset, more: sh.more, landscape: sh.is_landscape(), epoch: sh.epoch,
         });
     }
     // Row indices in the SERVER's order: the pool must not move with the profile's Library order.
@@ -3087,10 +3285,11 @@ impl HubRequest {
                         // A random hub's sample is new on every read and a ledger's positions are not
                         // listing offsets, so neither can be reloaded where it stood. The row keeps
                         // its window, which is also what keeps the user's card where it is.
-                        let (title, library) = (shelf.title.clone(), shelf.library);
+                        let (title, library, shape) = (shelf.title.clone(), shelf.library, shelf.shape);
                         *shelf = old.clone();
                         shelf.title = title;
                         shelf.library = library; // this refresh's projection decided it, as for every row
+                        shelf.shape = shape;
                         continue;
                     }
                     // `/hubs` itself answered: a failed window reload keeps the first-page shelf.
@@ -3355,17 +3554,21 @@ pub fn registry_keys_for_test() -> ClientKeys {
 /// library the section table has not enumerated yet, both pass. The pin is a decision about
 /// libraries we know about, and the alternative — hiding what we cannot classify — empties Home on
 /// the frame it boots, which is the same mistake [`feeds_home`] documents one level up.
-pub(crate) fn item_pinned(pins: &[(ServerId, i64, bool)], m: &PmsMovie) -> bool {
-    if m.sec == 0 {
+fn section_pinned(pins: &[(ServerId, i64, bool)], sid: ServerId, sec: i64) -> bool {
+    if sec == 0 {
         return true; // the server said nothing about this row's library
     }
     match pins
         .iter()
-        .find(|(sid, key, _)| *sid == m.sid && *key == m.sec)
+        .find(|(s, key, _)| *s == sid && *key == sec)
     {
         Some((_, _, pinned)) => *pinned,
         None => true, // not enumerated yet
     }
+}
+
+pub(crate) fn item_pinned(pins: &[(ServerId, i64, bool)], m: &PmsMovie) -> bool {
+    section_pinned(pins, m.sid, m.sec)
 }
 
 /// The two server sets [`feeds_home`] takes, folded out of the retained directory's favourite
@@ -3558,7 +3761,10 @@ fn sync_roster_with_scope(state: &mut PmsState, scope: &BrowseScope) {
 /// MAIN THREAD, and callers release the [`SRCS`] guard first: the re-selection re-enters this
 /// module ([`index_of_rk`]) to walk the catalog just replaced.
 fn commit(state: &mut PmsState, build: HubBuild, live_tv_at: Option<usize>) -> c_int {
-    let (new_cat, new_hubs, new_pool) = build;
+    let (new_cat, mut new_hubs, new_pool) = build;
+    if let Some(deck) = new_hubs.iter_mut().find(|hub| hub.hub_id == DECK_ID) {
+        deck.epoch = state.deck_epoch;
+    }
     let n = new_cat.len();
     state.published = Some(Arc::new(HomeCatalog { items: new_cat, hubs: new_hubs, heroes: new_pool, live_tv_at }));
     state.catalog_gen = state.catalog_gen.wrapping_add(1);
@@ -3990,7 +4196,7 @@ fn run_settled(
         },
         HubsCmd::Hold { lo, hi } => {
             let before = visible_projection(state);
-            let endpoints = run_hold(state, adapter, scope, lo, hi, launch);
+            let endpoints = run_hold(state, adapter, scope, lo.index(), hi.index(), launch);
             crate::stores::StoreOutcome { changed: before != visible_projection(state), endpoints }
         }
         HubsCmd::Retry => {
@@ -4016,7 +4222,7 @@ fn run_settled(
         },
         HubsCmd::Publish { home_top_visible, focused_hub, press_live } => {
             let before = visible_projection(state);
-            publish_staged(state, scope, home_top_visible, focused_hub, press_live);
+            publish_staged(state, scope, home_top_visible, focused_hub.map(CatalogRow::index), press_live);
             crate::stores::StoreOutcome::changed(visible_projection(state) != before)
         }
     }
@@ -4142,20 +4348,35 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
                     refreshed = true;
                 }
             }
-            None => { endpoints.insert(landed_fail(s)); }
+            None => {
+                let was_eligible = s.deck_eligible();
+                endpoints.insert(landed_fail(s));
+                if was_eligible && !s.deck_eligible() {
+                    dirty = true;
+                }
+            }
         }
     }
     if state.deck_ask.as_ref().is_some_and(|ask| deck_ready(ask, &srcs)) {
         if let Some(ask) = state.deck_ask.take() {
             // a window with no card to show asks on, by the same path, a page further
-            if move_deck(&mut srcs, scope, ask.before, ask.pages).is_none() {
-                state.srcs = srcs;
-                endpoints.merge(ask_deck(state, adapter, ask.before, ask.pages + 1, scope, &mut *launch));
-                srcs = std::mem::take(&mut state.srcs);
+            match move_deck(&mut srcs, scope, ask.before, ask.pages) {
+                None => {
+                    state.srcs = srcs;
+                    endpoints.merge(ask_deck(state, adapter, ask.before, ask.pages + 1, scope, &mut *launch));
+                    srcs = std::mem::take(&mut state.srcs);
+                    dirty = true;
+                    paged = true;
+                }
+                Some(moved) => {
+                    if moved || dirty {
+                        state.deck_epoch = state.deck_epoch.wrapping_add(1);
+                        dirty = true;
+                        paged = true;
+                    }
+                }
             }
         }
-        dirty = true;
-        paged = true;
     }
     // Anything but Ready with nothing in flight is a state only a fetch can leave: Failed (with a
     // backoff owed) or a Loading whose worker landed stale and was dropped — the latter owes
@@ -4231,7 +4452,7 @@ fn build_test(n: usize) -> SourceBuild {
     SourceBuild {
         cw: Vec::new(),
         lane: Default::default(),
-        shelves: vec![Shelf { library: ShelfLibrary::Unknown, epoch: 0,
+        shelves: vec![Shelf { library: ShelfLibrary::Unknown, shape: ShelfShape::Unknown, epoch: 0,
             title: "Continue Watching".into(),
             hub_id: "home.continue".into(),
             key: String::new(),
@@ -4305,7 +4526,7 @@ pub fn seed_two_library_home_for_test(
     source.last = Some(SourceBuild {
         cw: Vec::new(),
         lane: Default::default(),
-        shelves: vec![Shelf { library: ShelfLibrary::Unknown, epoch: 0,
+        shelves: vec![Shelf { library: ShelfLibrary::Unknown, shape: ShelfShape::Unknown, epoch: 0,
             title: "Recent".into(),
             hub_id: "home.movies.recent".into(),
             key: String::new(),
@@ -4381,6 +4602,9 @@ fn reset_with_scope(state: &mut PmsState, adapter: &Arc<PmsAdapter>, scope: &Bro
     // a store that no longer waits for it.
     state.jobs.clear();
     state.deck_ask = None;
+    state.deck_epoch = 0;
+    state.hold = (0, HOLD_ROWS - 1);
+    state.publish_memo = None;
     forget_roster(state);
     state.seen_facts = u32::MAX;
     // Adopt the retained pin semantics with the empty commit below: a change from BEFORE this reset

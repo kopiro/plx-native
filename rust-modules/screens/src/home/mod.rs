@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use plx_data::pms::{HeroRef, HubIdentity, HubRef, HubsView, PmsMovie};
+use plx_data::pms::{HeroRef, HubIdentity, HubRef, HubsView, HubsViewKey, PmsMovie};
 use plx_ui::a11y::{A11y, A11yPath, Role as A11yRole, Seg};
 use plx_data::stores::hubs::HubsCmd;
 use plx_data::stores::{StoreCmd, StoreId, StoreWork};
@@ -161,6 +161,9 @@ struct HubProjection {
     elems: Vec<u32>,
     /// The row is a descriptor: its `elems` are placeholder slots, minted when the ring released it.
     placeholders: bool,
+    /// **This row is EPISODES, so Home draws it as landscape stills** ([`RowStyle::EPISODE`]) rather
+    /// than portrait posters ([`RowStyle::HOME`]), matching the Library Recommended page.
+    landscape: bool,
     /// Where the row's linked heading leads: the collection a promoted `custom.collection.*` hub
     /// lists, classified once per publication. Every other row is unlinked and keeps its plain
     /// heading.
@@ -181,6 +184,12 @@ struct HubProjection {
     /// table's: the row is projected again, whatever the next publication holds. Only
     /// [`HomeScreen::invalidate_projection`] sets it, and a projection is always built unset.
     stale: bool,
+}
+
+impl HubProjection {
+    fn kind(&self) -> HomeRowKind {
+        row_kind(&self.identity, self.landscape)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -738,6 +747,13 @@ pub struct HomeScreen {
     item_index: HashMap<HomeHubIdentity, HubKeys>,
     group_index: HashMap<HomeHubIdentity, usize>,
     projected_generation: Option<u32>,
+    /// Extra non-catalog shelf revision projected alongside `projected_generation` (`None`: not yet
+    /// projected; `Some(rev)`: `HubsView::view_key().extra`). Kept alongside `projected_generation`
+    /// so [`SHAPE`] and session replay layouts remain unchanged.
+    projected_extra: Option<Option<u32>>,
+    /// Monotonic counter incremented on every projection in [`Self::sync_catalog`], letting
+    /// [`CardSource::revision`] distinguish projections where only `projected_extra` moved.
+    projection_epoch: u64,
     /// The Continue Watching row's cards by element as the latest projection showed them (an
     /// `Arc` clone each, not the catalog), so the NEXT publication can fade out the ones it
     /// removes. Not canon.
@@ -852,6 +868,8 @@ impl HomeScreen {
             item_index: HashMap::new(),
             group_index: HashMap::new(),
             projected_generation: None,
+            projected_extra: None,
+            projection_epoch: 0,
             cw_cards: HashMap::new(),
             cw_offset: 0,
             rebound: HashSet::new(),
@@ -941,8 +959,17 @@ impl HomeScreen {
     /// and a key table edited from outside a projection (a restore, an adopted show) would then
     /// disagree with the rows kept over it: a tile listing an element that now names another
     /// card, a key remembering the place of the instance it came from.
+    fn projected_tuple(&self) -> (Option<u32>, Option<Option<u32>>) {
+        (self.projected_generation, self.projected_extra)
+    }
+
+    fn is_projected(&self, key: HubsViewKey) -> bool {
+        self.projected_generation == Some(key.catalog.raw()) && self.projected_extra == Some(key.extra)
+    }
+
     fn invalidate_projection(&mut self) {
         self.projected_generation = None;
+        self.projected_extra = None;
         for row in &mut self.rows {
             row.stale = true;
         }
@@ -961,7 +988,7 @@ impl HomeScreen {
                 key: key.into(),
             },
             None => HomeHubIdentity::Ephemeral {
-                generation: view.generation,
+                generation: view.catalog_generation().raw(),
                 ordinal: row as u32,
             },
         }
@@ -1100,9 +1127,9 @@ impl HomeScreen {
     /// new generation). A page that comes back from under a cover raises damage on this and on a
     /// moved caption policy (`step`'s head), and on nothing else.
     fn sync_catalog_changed<H: HomeLike>(&mut self, cx: &Cx<'_, H>) -> bool {
-        let projected = self.projected_generation;
+        let projected = self.projected_tuple();
         self.sync_catalog(cx);
-        self.projected_generation != projected
+        self.projected_tuple() != projected
     }
 
     /// Project the published catalog onto the page's rows, keys and shelves. **The cost follows the
@@ -1115,9 +1142,11 @@ impl HomeScreen {
     fn sync_catalog<H: HomeLike>(&mut self, cx: &Cx<'_, H>) {
         self.caption_policy = crate::registry::captions::policy_for(H::screen_inputs(cx));
         let view = H::hubs(cx);
-        if self.projected_generation == Some(view.generation) {
+        let view_key = view.view_key();
+        if self.is_projected(view_key) {
             return;
         }
+        let catalog_gen = view_key.catalog.raw();
         let mut rows = Vec::with_capacity(view.hub_count());
         // Where a row was, by identity: at the same position first (the ring changes a row's
         // cards, not its place), then by the map of the old rows. The matching is the registry's,
@@ -1133,7 +1162,7 @@ impl HomeScreen {
             // cards are nowhere on screen or near it, so a ring move costs nothing per such row.
             // A row of cards keeps them while they are the same cards.
             if same_place && seats.at(row).is_some_and(|old|
-                !old.stale && old.placeholders == placeholders && old.title == hub.title
+                !old.stale && old.placeholders == placeholders && old.landscape == hub.landscape && old.title == hub.title
                     && if placeholders {
                         old.elems.len() == hub.items.len()
                     } else {
@@ -1160,7 +1189,7 @@ impl HomeScreen {
                     let mut elems = Vec::with_capacity(hub.items.len().min(MAX_ITEMS));
                     for (col, item) in hub.items.iter().take(MAX_ITEMS).enumerate() {
                         let item_ref = if item.rk.is_empty() {
-                            ItemRef::Slot { generation: view.generation, ordinal: col as u32 }
+                            ItemRef::Slot { generation: catalog_gen, ordinal: col as u32 }
                         } else {
                             ItemRef::Item { sid: item.sid, rk: &item.rk }
                         };
@@ -1184,6 +1213,7 @@ impl HomeScreen {
                 group,
                 elems,
                 placeholders,
+                landscape: hub.landscape,
                 link,
                 title: hub.title.to_owned(),
                 cards: if placeholders { Vec::new() } else { hub.items.iter().take(MAX_ITEMS).cloned().collect() },
@@ -1203,11 +1233,23 @@ impl HomeScreen {
             let mut old_shelves: Vec<Option<Shelf>> = std::mem::take(&mut self.grid.shelves).into_iter().map(Some).collect();
             self.grid.shelves = Vec::with_capacity(rows.len());
             for (row, projection) in rows.iter().enumerate() {
-                // a shelf stays with its identity, wherever the row went
-                let kept = matched[row].and_then(|old| old_shelves.get_mut(old)?.take());
-                let shelf = kept.unwrap_or_else(|| Shelf::new(self.entry, *style_of(&projection.identity)).cull_margin(GLOW_PAD)
-                    .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching));
+                // a shelf stays with its identity, wherever the row went, while its tile style matches
+                let want = kind_style(projection.kind());
+                let prev = matched[row].and_then(|old| old_shelves.get_mut(old)?.take());
+                let shelf = match prev {
+                    Some(shelf) if shelf_matches_style(&shelf, want) => shelf,
+                    prev => rebuild_shelf(self.entry, projection, want, prev.map(|s| s.scroll()), cx.focus.current),
+                };
                 self.grid.shelves.push(shelf);
+            }
+        } else {
+            for (row, projection) in rows.iter().enumerate() {
+                let want = kind_style(projection.kind());
+                if let Some(shelf) = self.grid.shelves.get_mut(row) {
+                    if !shelf_matches_style(shelf, want) {
+                        *shelf = rebuild_shelf(self.entry, projection, want, Some(shelf.scroll()), cx.focus.current);
+                    }
+                }
             }
         }
         if !self.restored_scroll.is_empty() {
@@ -1266,9 +1308,11 @@ impl HomeScreen {
             view.state != plx_data::pms::HubState::Ready
                 && !self.rows.iter().any(|row| row.group.0 == *group)
         });
-        self.projected_generation = Some(view.generation);
+        self.projected_generation = Some(catalog_gen);
+        self.projected_extra = Some(view_key.extra);
+        self.projection_epoch = self.projection_epoch.wrapping_add(1).max(1);
         self.stash_removed_continue_watching(view);
-        self.prune_keys(&removed, view.generation, cx.focus.current.map(|key| key.elem), &cx.focus.remembered);
+        self.prune_keys(&removed, catalog_gen, cx.focus.current.map(|key| key.elem), &cx.focus.remembered);
         self.reconcile_carousel(view);
     }
 
@@ -1718,9 +1762,9 @@ impl HomeScreen {
         }
     }
 
-    /// The row style row `row`'s shelf is drawn in ([`style_of`]).
+    /// The row style row `row`'s shelf is drawn in ([`kind_style`]).
     fn row_style(&self, row: usize) -> &'static RowStyle {
-        self.rows.get(row).map_or(&RowStyle::HOME, |r| style_of(&r.identity))
+        self.rows.get(row).map_or(&RowStyle::HOME, |r| kind_style(r.kind()))
     }
 
     /// **Is `row` the Continue Watching row standing at the head of the page?** Its stills are in
@@ -1758,7 +1802,7 @@ impl HomeScreen {
         ShelfColumn {
             rows: self.rows.len(),
             policy: self.caption_policy,
-            kind_of: move |i| self.rows.get(i).map_or(HomeRowKind::Poster, |r| row_kind(&r.identity)),
+            kind_of: move |i| self.rows.get(i).map_or(HomeRowKind::Poster, HubProjection::kind),
         }
     }
 
@@ -1780,11 +1824,13 @@ impl HomeScreen {
 
     /// The row whose label band is open (or opening) for `focus` — the focused card's row, `None`
     /// on a linked heading, and `fallback` (the row a hero→grid door would open) otherwise.
-    /// The band the shelf at `row` opens when focused (`None`, a linked heading focused, opens none):
-    /// the Continue Watching deck's is its own ([`shelf_policy`]).
+    /// The band the shelf at `row` opens when focused: each row kind takes its own band via
+    /// [`kind_band_h`] / [`kind_policy`] (Continue Watching 0, Live TV its own policy, episode
+    /// shelves the legacy 114 px band, poster shelves the Under posters setting; `None` falls back
+    /// to the poster band).
     fn band_open_at(&self, row: Option<usize>) -> f32 {
         row.and_then(|row| self.rows.get(row)).map_or_else(|| band_open_of(false, self.caption_policy),
-            |hub| ui_cards::band_open_for(plx_ui::caption_policy::band_h(&hub_policy(&hub.identity, self.caption_policy))))
+            |hub| ui_cards::band_open_for(kind_band_h(hub.kind(), self.caption_policy)))
     }
 
     fn band_row(&self, focus: Option<FocusKey<u32>>, fallback: usize) -> Option<usize> {
@@ -1863,13 +1909,13 @@ impl HomeScreen {
     /// them out before it adopts them as `self.rows`).
     fn layout_grid_of(&mut self, rows: &[HubProjection]) {
         for (shelf, hub) in self.grid.shelves.iter_mut().zip(rows) {
-            shelf.set_caption_policy(Some(hub_policy(&hub.identity, self.caption_policy)));
+            shelf.set_caption_policy(kind_policy(hub.kind(), self.caption_policy));
         }
         let top = PEEK_Y + (GRID_TOP_Y - PEEK_Y) * self.snap.pos;
         let mut flow = 0.0;
         for (shelf, hub) in self.grid.shelves.iter_mut().zip(rows) {
             shelf.set_base_y(top + flow - self.grid.scroll_y.pos * self.snap.pos);
-            flow += style_of(&hub.identity).pitch_fixed() + shelf.under_band();
+            flow += kind_style(hub.kind()).pitch_fixed() + shelf.under_band();
         }
     }
 
@@ -1884,7 +1930,10 @@ impl HomeScreen {
         // rest when they wake rather than being adopted whole.
         let dormant = self.snap.pos <= 0.5;
         let mut shelves = std::mem::take(&mut self.grid.shelves);
-        let mut on_screen: Option<(usize, usize)> = focused.map(|(row, _)| (row, row));
+        let mut on_screen: Option<(usize, usize)> = focused
+            .and_then(|(row, _)| view.catalog_hub_index(row))
+            .map(|row| (row.index(), row.index()));
+        let mut fallback_view_row: Option<usize> = focused.map(|(row, _)| row);
         for (row, shelf) in shelves.iter_mut().enumerate() {
             // the Continue Watching row stands in view on the hero's page: it is live there
             let asleep = dormant && !self.holds_page(row);
@@ -1893,7 +1942,12 @@ impl HomeScreen {
             let bottom = shelf.base_y() + self.row_style(row).h + shelf.under_band();
             let visible = !asleep && on_axis(top, bottom - top, SCR_H, 0.0);
             if visible {
-                on_screen = Some(on_screen.map_or((row, row), |(lo, hi)| (lo.min(row), hi.max(row))));
+                fallback_view_row.get_or_insert(row);
+                if let Some(catalog_row) = view.catalog_hub_index(row).map(|r| r.index()) {
+                    on_screen = Some(on_screen.map_or((catalog_row, catalog_row), |(lo, hi)| {
+                        (lo.min(catalog_row), hi.max(catalog_row))
+                    }));
+                }
             }
             let mut src = self.cards_with(cx, view, row);
             src.paging = visible && focused.is_some_and(|(r, col)|
@@ -1912,7 +1966,7 @@ impl HomeScreen {
             if let Some(edge) = shelf.page_ask(cx, &src, wanted, offset, visible) {
                 let before = edge == ui_cards::PageEdge::Before;
                 if let Some(cmd) = self.hub(view, row).and_then(|hub| hub_page_cmd(&hub,
-                    |sid, id, key| HubsCmd::Page { sid, id, key, before, seen: view.generation })) {
+                    |sid, id, key| HubsCmd::Page { sid, id, key, before, seen: view.catalog_generation() })) {
                     fx.push(Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(cmd))));
                 }
             }
@@ -1924,11 +1978,23 @@ impl HomeScreen {
         // The store holds cards for the rows in view and `HOLD_MARGIN` either side (`HoldBand` asks
         // for `HOLD_SLACK` more, once, so a scroll does not re-send the band on every row); the rest
         // keep a descriptor.
-        if !self.rows.is_empty() {
-            let (lo, hi) = on_screen.unwrap_or((0, 0));
-            if let Some(hold) = self.hold.next((lo, hi), self.rows.len()) {
-                fx.push(Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo: hold.0, hi: hold.1 }))));
+        let catalog_len = view.catalog_hub_count();
+        if catalog_len > 0 {
+            let band = on_screen.unwrap_or_else(|| {
+                let row = fallback_view_row
+                    .and_then(|row| view.nearest_catalog_row(row))
+                    .map_or(0, |r| r.index());
+                (row, row)
+            });
+            if let Some((lo, hi)) = self
+                .hold
+                .next(band, catalog_len)
+                .and_then(|hold| view.catalog_hold_band(hold))
+            {
+                fx.push(Fx::App(AppFx::Store(StoreId::Hubs, StoreCmd::Hubs(HubsCmd::Hold { lo, hi }))));
             }
+        } else {
+            self.hold.forget();
         }
         if let Some(row) = self.rest_row(engine).filter(|row| *row < self.rows.len() && !self.free) {
             self.grid.scroll_target = self.rest_scroll_of(row);
@@ -2142,7 +2208,7 @@ impl HomeScreen {
         );
         self.prefetch(view);
         let hint = self.hint_input(cx, snap_moving);
-        if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint) {
+        if let Some(event) = self.hold_hint.step(hint, t.ms, dt, &mut |ev| fx.note(ev), cx.hold_hint, cx.modal) {
             fx.push(Fx::HoldHint(event));
         }
 
@@ -2337,6 +2403,10 @@ impl HomeScreen {
     }
 
     fn activate<H: HomeLike>(&mut self, elem: u32, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
+        if let Some(req) = crate::registry::room_press(elem) {
+            fx.push(Fx::App(AppFx::Loop(req)));
+            return;
+        }
         if let Some(req) = Self::request_for_strip(elem) {
             fx.push(Fx::App(AppFx::Home(req)));
             return;
@@ -2530,7 +2600,10 @@ impl HomeScreen {
     /// hero's own (`None` once the hero has faded out). One place builds it, for the draw and for the
     /// name the backdrop's cached picture is looked up by (`Backdrop::ground_key`).
     fn backdrop_shade(&self, env: &Env) -> Option<plx_ui::widgets::WashScrim> {
-        (env.hero_a > 0.01).then(|| home_shade(self.shelf_fade(env.hero_a), env.hero_a))
+        let art_a = reveal(self.backdrop.tex.0, &self.backdrop.art)
+            .max(reveal(self.backdrop.outgoing_tex.0, &self.backdrop.outgoing_art));
+        let k = env.hero_a * art_a;
+        (k > 0.01).then(|| home_shade(self.shelf_fade(k), k))
     }
 
     fn draw_hero(
@@ -2578,7 +2651,7 @@ impl HomeScreen {
         let draw = |hero: &PmsMovie, index: usize, p: Painter| {
             if let Some((dots, pager)) = self.pager(view, hero, index, measure) {
                 dots.centered_y(pager.dots_x, HERO_PAGER_CY).draw(env, p);
-                plx_ui::icons::draw(p, Icon::Chevron, pager.chevron, theme::TEXT_SECONDARY);
+                plx_ui::icons::draw(p, Icon::Chevron, pager.chevron, theme::hero::INK_SECONDARY);
             }
         };
         if let Some((out_x, in_x)) = self.slide_offsets() {
@@ -2692,32 +2765,35 @@ impl HomeScreen {
                 continue;
             }
             let row_y = self.grid.base_y(row);
-            // The heading rides the page under the chrome, which stays: it fades by where it is
-            // DRAWN (`scroll_chrome`'s clearance, at the place the lift leaves it) and is gone
-            // before it reaches the chip, so no ink of it ever stands over the chip's rows. The
-            // focused row's heading rests whole: its drawn place is clear of the ramp.
-            let alpha = env.sp * plx_ui::scroll_chrome::clearance_under_shown_chrome(heading_y(row_y, self.grid.lift(row)));
-            if let Some(linked) = self.heading_widget(view, row).filter(|_| env.sp > 0.02) {
-                let m = linked.measure(f.measure);
-                let focus_t = f32::from(heading == Some(row) && env.sp > 0.5);
-                linked.draw(
-                    p.alpha(alpha),
-                    MARGIN_X,
-                    heading_y(row_y, self.grid.lift(row)),
-                    focus_t,
-                    &m,
-                    f.measure,
-                );
-            } else if env.sp > 0.02 {
-                ui_cards::draw_heading(
-                    p.alpha(alpha),
-                    hub.title,
-                    hub.source,
-                    MARGIN_X,
-                    heading_y(row_y, self.grid.lift(row)),
-                    f32::INFINITY,
-                    f.measure,
-                );
+            let hy = heading_y(row_y, self.grid.lift(row));
+            if ui_cards::heading_visible(p, hy) {
+                // The heading rides the page under the chrome, which stays: it fades by where it is
+                // DRAWN (`scroll_chrome`'s clearance, at the place the lift leaves it) and is gone
+                // before it reaches the chip, so no ink of it ever stands over the chip's rows. The
+                // focused row's heading rests whole: its drawn place is clear of the ramp.
+                let alpha = env.sp * plx_ui::scroll_chrome::clearance_under_shown_chrome(hy);
+                if let Some(linked) = self.heading_widget(view, row).filter(|_| env.sp > 0.02) {
+                    let m = linked.measure(f.measure);
+                    let focus_t = f32::from(heading == Some(row) && env.sp > 0.5);
+                    linked.draw(
+                        p.alpha(alpha),
+                        MARGIN_X,
+                        hy,
+                        focus_t,
+                        &m,
+                        f.measure,
+                    );
+                } else if env.sp > 0.02 {
+                    ui_cards::draw_heading(
+                        p.alpha(alpha),
+                        hub.title,
+                        hub.source,
+                        MARGIN_X,
+                        hy,
+                        f32::INFINITY,
+                        f.measure,
+                    );
+                }
             }
             if let Some(shelf) = self.grid.shelves.get(row) {
                 if shelf.has_ghosts() {
@@ -2971,7 +3047,7 @@ impl LogicalState for HomeScreen {
         let Self { deck_press: _, caption_policy: _, entry: _, instance: _, groups: _, items: _, next_group: _, next_elem: _,
             // `elem_at` is derived from `rows`, which the census already covers via its elems.
             // `item_index` / `group_index` are caches of `items` / `groups`, which are covered.
-            rows: _, elem_at: _, item_index: _, group_index: _, projected_generation: _, cw_cards: _, cw_offset: _, carousel_anchor: _, rebound: _, ghost_cards: _, restored_scroll: _, restore_reveal: _, hold: _, since_prune: _, #[cfg(test)] cost: _, carousel: _,
+            rows: _, elem_at: _, item_index: _, group_index: _, projected_generation: _, projected_extra: _, projection_epoch: _, cw_cards: _, cw_offset: _, carousel_anchor: _, rebound: _, ghost_cards: _, restored_scroll: _, restore_reveal: _, hold: _, since_prune: _, #[cfg(test)] cost: _, carousel: _,
             outgoing: _, hero_flip_cd: _, hero_slide: _, hero_dir: _, hero_auto: _, hero_pinned: _, covered: _,
             snap_target: _,
             // Whether the tick pulls the scroll to the focused shelf. What it decides is
@@ -3118,7 +3194,7 @@ impl<H: HomeLike> Focusable<H> for HomeScreen {
                     MARGIN_X,
                     top + CARD_DY,
                     SCR_W - 2.0 * MARGIN_X,
-                    style_of(&projection.identity).h + plx_ui::caption_policy::band_h(&hub_policy(&projection.identity, self.caption_policy)),
+                    kind_style(projection.kind()).h + kind_band_h(projection.kind(), self.caption_policy),
                 ),
                 len: projection.elems.len(),
                 elem: ElemKind::Card,
@@ -3472,7 +3548,7 @@ impl HomeScreen {
         self.elem_at.get(&elem).filter(|&&(r, _)| r as usize == row).map(|&(_, c)| c as usize)
     }
 
-    /// Tell every row's shelf what moved (`FocusMoved`): it keeps no focus of its own and reads
+    /// Tell every row's shelf what moved (`FocusMoved`) and key input (`Input`): it keeps no focus of its own and reads
     /// the engine's at the next tick. Presses and holds are NOT routed through it; they stay the
     /// page's own `activate` and `emit_item_menu`, on the element the engine holds.
     fn feed_shelves<H: HomeLike>(&mut self, ev: &ScreenEvent<H>, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
@@ -3491,7 +3567,7 @@ impl HomeScreen {
 
     fn cancel_row_page<H: HomeLike>(&mut self, row: usize, cx: &Cx<'_, H>, fx: &mut Effects<'_, H>) {
         let requested = self.grid.shelves.get(row).is_some_and(ui_cards::Shelf::has_page_request);
-        if let Some(shelf) = self.grid.shelves.get_mut(row) { shelf.reset_page_requests(); shelf.drop_page_flight(); }
+        if let Some(shelf) = self.grid.shelves.get_mut(row) { shelf.drop_page_flight(); }
         if !requested { return; }
         if let Some(hub) = self.hub(H::hubs(cx), row).filter(|hub| hub.more || hub.offset > 0) {
             if let Some(cmd) = hub_page_cmd(&hub, |sid, id, key| HubsCmd::CancelPage { sid, id, key }) {
@@ -3643,6 +3719,7 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
         }
         if let ScreenEvent::Input(InputEvent { kind: InputKind::Key { .. }, .. }) = ev {
             self.reveal_press = None;
+            self.feed_shelves(ev, cx, fx);
         }
         // A click brings the page to what it clicked, the way a key's move does; a click on a
         // card the screen shows only part of does only that (`reveal_press`).
@@ -3714,12 +3791,12 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                 // The dispatcher hands this to the host page of EVERY dismissal, and a covered page
                 // comes back to the place and projection it was frozen at: that is not a change.
                 // A body minted again (a pop, an eviction) lands somewhere else, and is.
-                let before = (self.projected_generation, self.place());
+                let before = (self.projected_tuple(), self.place());
                 self.adopt_shows(memory, H::hubs(cx));
                 self.restore(memory);
                 self.sync_catalog(cx);
                 self.cta_available = self.hero_len(H::hubs(cx)) > 0;
-                if before != (self.projected_generation, self.place()) {
+                if before != (self.projected_tuple(), self.place()) {
                     fx.invalidate(Provenance::Nav);
                 }
                 Handled::Yes
@@ -3759,9 +3836,23 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                 self.tick(*tick, cx, fx);
                 Handled::Yes
             }
-            ScreenEvent::StoreChanged(ord, _) if *ord == StoreId::Hubs.ord() || *ord == StoreId::LiveTv.ord() => {
-                for shelf in &mut self.grid.shelves { shelf.reset_page_requests(); }
+            ScreenEvent::StoreChanged(ord, _) if *ord == StoreId::Browse.ord() => {
+                if self.sync_catalog_changed(cx) {
+                    if self.rows.is_empty() {
+                        self.snap_target = 0.0;
+                    }
+                    fx.invalidate(Provenance::Landing(fx.from()));
+                }
+                Handled::Yes
+            }
+            ScreenEvent::StoreChanged(ord, _)
+                if *ord == StoreId::Hubs.ord() || *ord == StoreId::LiveTv.ord() =>
+            {
+                if *ord == StoreId::Hubs.ord() {
+                    for shelf in &mut self.grid.shelves { shelf.reset_page_requests(); }
+                }
                 self.projected_generation = None;
+                self.projected_extra = None;
                 self.sync_catalog(cx);
                 if self.rows.is_empty() {
                     self.snap_target = 0.0;
@@ -3827,8 +3918,9 @@ impl<H: HomeLike> Machine<H> for HomeScreen {
                             (self.grid.shelves.get_mut(row), self.rows.get(row))
                         {
                             let count = hub.elems.len();
+                            let style = kind_style(hub.kind());
                             let scroll = ui_cards::scroll_into_view(shelf.scroll(), col, count,
-                                style_of(&hub.identity).w, style_of(&hub.identity).gap, SCR_W - 2.0 * MARGIN_X);
+                                style.w, style.gap, SCR_W - 2.0 * MARGIN_X);
                             shelf.restore_scroll(scroll, count);
                         }
                         self.grid.scroll_target = self.rest_scroll_of(row);
@@ -3948,6 +4040,7 @@ impl<H: HomeLike> Screen<H> for HomeScreen {
         HomeScreen::redraw_focused::<H>(self, f, focus)
     }
     fn glides(&self) -> bool { true }
+    fn held_step_ms(&self) -> Option<u32> { Some(crate::registry::CARD_REPEAT_MS) }
     fn name(&self) -> &'static str {
         super::registry::word::HOME
     }
@@ -4305,33 +4398,63 @@ fn col_at(x: f32, scroll: f32, count: usize) -> Option<usize> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HomeRowKind {
     Deck,
+    Episode,
     Live,
     Poster,
 }
 
-fn row_kind(identity: &HomeHubIdentity) -> HomeRowKind {
+fn row_kind(identity: &HomeHubIdentity, landscape: bool) -> HomeRowKind {
     if *identity == HomeHubIdentity::ContinueWatching {
         HomeRowKind::Deck
     } else if is_live_hub(identity) {
         HomeRowKind::Live
+    } else if landscape {
+        HomeRowKind::Episode
     } else {
         HomeRowKind::Poster
     }
 }
 
+/// **The row style a hub's shelf is drawn in**: the Continue Watching row is a row of landscape
+/// stills ([`RowStyle::STILL`]), an all-episodes shelf (Recently Watched Episodes, Recently
+/// Released Episodes, …) uses the episode strip's landscape stills ([`RowStyle::EPISODE`]),
+/// Live TV's Recent channels row uses 250×140 channel plates ([`RowStyle::CHANNEL`]), and every
+/// other hub a poster shelf ([`RowStyle::HOME`]).
 fn kind_style(kind: HomeRowKind) -> &'static RowStyle {
     match kind {
         HomeRowKind::Deck => &RowStyle::STILL,
+        HomeRowKind::Episode => &RowStyle::EPISODE,
         HomeRowKind::Live => &RowStyle::CHANNEL,
         HomeRowKind::Poster => &RowStyle::HOME,
     }
 }
 
-/// **The row style a hub's shelf is drawn in**: the Continue Watching row is a row of landscape
-/// stills ([`RowStyle::STILL`]), Live TV's Recent channels row uses 250×140 channel plates
-/// ([`RowStyle::CHANNEL`]), and every other hub a poster shelf ([`RowStyle::HOME`]).
-fn style_of(identity: &HomeHubIdentity) -> &'static RowStyle {
-    kind_style(row_kind(identity))
+fn shelf_matches_style(shelf: &Shelf, style: &RowStyle) -> bool {
+    shelf.style().w == style.w && shelf.style().h == style.h && shelf.style().gap == style.gap
+}
+fn rebuild_shelf(
+    entry: EntryId,
+    projection: &HubProjection,
+    want: &RowStyle,
+    old_scroll: Option<f32>,
+    focus: Option<FocusKey<u32>>,
+) -> Shelf {
+    let mut shelf = Shelf::new(entry, *want)
+        .cull_margin(GLOW_PAD)
+        .animate_landings(projection.identity == HomeHubIdentity::ContinueWatching);
+    let count = projection.elems.len();
+    let focused_col = focus
+        .filter(|k| k.entry == entry)
+        .and_then(|k| projection.elems.iter().position(|e| *e == k.elem));
+    if let Some(col) = focused_col {
+        let scroll = ui_cards::scroll_into_view(
+            old_scroll.unwrap_or(0.0), col, count, want.w, want.gap, SCR_W - 2.0 * MARGIN_X,
+        );
+        shelf.restore_scroll(scroll, count);
+    } else if let Some(scroll) = old_scroll {
+        shelf.restore_scroll(scroll, count);
+    }
+    shelf
 }
 fn heading_y(row_y: f32, lift: f32) -> f32 {
     row_y - TITLE_DY - lift
@@ -4345,15 +4468,18 @@ fn shelf_policy(deck: bool, policy: plx_ui::caption_policy::CaptionPolicy) -> pl
 fn is_live_hub(identity: &HomeHubIdentity) -> bool {
     matches!(identity, HomeHubIdentity::Identifier { id, .. } if id.as_ref() == plx_data::livetv::LIVE_TV_HUB)
 }
-fn kind_policy(kind: HomeRowKind, policy: plx_ui::caption_policy::CaptionPolicy) -> plx_ui::caption_policy::CaptionPolicy {
+/// The caption policy a Home row follows: landscape episode shelves are not posters and follow no
+/// Under posters policy (`None`, keeping the legacy 114 px band), matching Recommended.
+fn kind_policy(kind: HomeRowKind, policy: plx_ui::caption_policy::CaptionPolicy) -> Option<plx_ui::caption_policy::CaptionPolicy> {
     match kind {
-        HomeRowKind::Live => crate::registry::captions::live_tv_policy(),
-        HomeRowKind::Deck => crate::registry::captions::NOTHING_UNDER_STILLS,
-        HomeRowKind::Poster => policy,
+        HomeRowKind::Live => Some(crate::registry::captions::live_tv_policy()),
+        HomeRowKind::Deck => Some(crate::registry::captions::NOTHING_UNDER_STILLS),
+        HomeRowKind::Episode => None,
+        HomeRowKind::Poster => Some(policy),
     }
 }
-fn hub_policy(identity: &HomeHubIdentity, policy: plx_ui::caption_policy::CaptionPolicy) -> plx_ui::caption_policy::CaptionPolicy {
-    kind_policy(row_kind(identity), policy)
+fn kind_band_h(kind: HomeRowKind, policy: plx_ui::caption_policy::CaptionPolicy) -> f32 {
+    kind_policy(kind, policy).as_ref().map_or(ui_cards::LEGACY_BAND_H, plx_ui::caption_policy::band_h)
 }
 fn live_clock_stamp(view: Option<plx_data::livetv::LiveTvView<'_>>, wall: Option<plx_ui::fmt::Wall>) -> u64 {
     let (Some(view), Some(wall)) = (view, wall) else { return 0 };
@@ -4389,7 +4515,7 @@ struct ShelfColumn<K: Fn(usize) -> HomeRowKind> {
 }
 
 impl<K: Fn(usize) -> HomeRowKind> ShelfColumn<K> {
-    /// The row style row `row`'s shelf is drawn in ([`style_of`]).
+    /// The row style row `row`'s shelf is drawn in ([`kind_style`]).
     fn style(&self, row: usize) -> &'static RowStyle {
         kind_style((self.kind_of)(row))
     }
@@ -4438,7 +4564,7 @@ impl<K: Fn(usize) -> HomeRowKind> ShelfColumn<K> {
     /// The document's end, with the LAST shelf's band open.
     fn max_scroll(&self) -> f32 {
         let n = self.rows.max(1);
-        let last_open = ui_cards::band_open_for(plx_ui::caption_policy::band_h(&kind_policy((self.kind_of)(n - 1), self.policy)));
+        let last_open = ui_cards::band_open_for(kind_band_h((self.kind_of)(n - 1), self.policy));
         let h = self.top(n, Some(n - 1), last_open);
         (h - (SCR_H - CONTENT_Y) + DOCUMENT_END_PAD).max(0.0)
     }
@@ -4728,14 +4854,18 @@ impl<'s, 'v, 'l> HomeCards<'s, 'v, 'l> {
 }
 
 impl<'s, 'v, 'l> HomeCards<'s, 'v, 'l> {
+    fn kind(&self) -> HomeRowKind {
+        self.home.rows.get(self.row).map_or(HomeRowKind::Poster, HubProjection::kind)
+    }
+
     /// Is this row the Continue Watching deck of landscape stills?
     fn deck(&self) -> bool {
-        self.home.rows.get(self.row).is_some_and(|r| r.identity == HomeHubIdentity::ContinueWatching)
+        self.kind() == HomeRowKind::Deck
     }
 
     /// Is this row Live TV's Recent channels shelf?
     fn live(&self) -> bool {
-        self.home.rows.get(self.row).is_some_and(|r| is_live_hub(&r.identity))
+        self.kind() == HomeRowKind::Live
     }
 
     fn channel(&self, i: usize) -> Option<&'l plx_data::livetv::Channel> {
@@ -4779,7 +4909,7 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
     }
     /// The rows change only when a publication is projected.
     fn revision(&self) -> Option<u64> {
-        self.home.projected_generation.map(u64::from)
+        self.home.projected_generation.map(|_| self.home.projection_epoch)
     }
     /// The placeholder rule is not the paging rule: a row that continues shows it whether or not
     /// focus is near the edge that asks.
@@ -4837,31 +4967,38 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
             return Art::Poster(None);
         }
         let facts = self.facts(i);
-        if self.deck() { Art::Still(facts) } else { Art::Poster(facts) }
+        match self.kind() {
+            HomeRowKind::Deck | HomeRowKind::Episode => Art::Still(facts),
+            HomeRowKind::Live | HomeRowKind::Poster => Art::Poster(facts),
+        }
     }
 
     /// The Continue Watching still carries no label block under it: its footer is drawn ON the
-    /// tile ([`Self::overlay`]).
+    /// tile ([`Self::overlay`]). An episode shelf keeps the landscape still block
+    /// ([`captions::still_label`](crate::registry::captions::still_label)).
     fn label(&self, i: usize) -> ui_cards::TileLabel {
         let Some(item) = self.item(i) else { return ui_cards::TileLabel::default() };
-        if self.deck() { return ui_cards::TileLabel::default() }
-        if self.live() {
-            if let Some(ch) = self.channel(i) {
-                return crate::registry::captions::recent_channel_label(ch, self.wall);
+        match self.kind() {
+            HomeRowKind::Deck => ui_cards::TileLabel::default(),
+            HomeRowKind::Episode => crate::registry::captions::still_label(item, ""),
+            HomeRowKind::Live => {
+                if let Some(ch) = self.channel(i) {
+                    return crate::registry::captions::recent_channel_label(ch, self.wall);
+                }
+                if !item.show_title.is_empty() {
+                    crate::registry::captions::live_label(plx_os::i18n::msg::browse_livetv_recent_on_now(&item.show_title), None)
+                } else {
+                    crate::registry::captions::live_label(item.summary.clone(), None)
+                }
             }
-            return if !item.show_title.is_empty() {
-                crate::registry::captions::live_label(plx_os::i18n::msg::browse_livetv_recent_on_now(&item.show_title), None)
-            } else {
-                crate::registry::captions::live_label(item.summary.clone(), None)
-            };
+            HomeRowKind::Poster => crate::registry::captions::shelf_label(&self.home.caption_policy, item, false),
         }
-        crate::registry::captions::shelf_label(&self.home.caption_policy, item, false)
     }
 
-    /// A poster wears the resume bar through the shelf; a still draws its own in its footer and
-    /// Live TV channel plates carry no progress bar.
+    /// A poster wears the resume bar through the shelf; a still draws its own in its footer
+    /// (`deck_overlay` or `StillFooter::Shelf`) and Live TV channel plates carry no progress bar.
     fn progress(&self, i: usize) -> Option<f32> {
-        if self.deck() || self.live() { return None }
+        if matches!(self.kind(), HomeRowKind::Deck | HomeRowKind::Episode | HomeRowKind::Live) { return None }
         self.item(i).and_then(PmsMovie::resume_frac)
     }
 
@@ -4869,11 +5006,16 @@ impl<H: HomeLike> CardSource<H> for HomeCards<'_, '_, '_> {
     /// (`tile_facts::deck_overlay`; the backdrop darkens to near-black under it,
     /// [`HomeScreen::shelf_fade`]): the status text and bar, and on the focused card the cue for what OK does (a play glyph while the
     /// Playback setting says OK plays, an info glyph while it opens the page), opening with the
-    /// card's own focus pop (`Tile::pop`).
+    /// card's own focus pop (`Tile::pop`). An episode shelf carries its show name, address,
+    /// watched mark and optional bottom-edge progress bar (`StillFooter::Shelf`), matching
+    /// Recommended's landscape episode rows.
     fn overlay(&self, p: Painter, i: usize, tile: &ui_cards::Tile, measure: &dyn plx_machine::machine::Measure) {
-        if !self.deck() { return }
         let Some(facts) = self.facts(i) else { return };
-        crate::registry::tile_facts::deck_overlay(p, &facts, tile, measure, self.home.deck_press);
+        match self.kind() {
+            HomeRowKind::Deck => crate::registry::tile_facts::deck_overlay(p, &facts, tile, measure, self.home.deck_press),
+            HomeRowKind::Episode => plx_ui::widgets::still_overlay(p, &facts, tile.rect, tile.radius, plx_ui::widgets::StillFooter::Shelf, measure),
+            HomeRowKind::Live | HomeRowKind::Poster => {}
+        }
     }
 
     /// A card has landed once it has a rating key; the ring's placeholder slot is an empty movie.
